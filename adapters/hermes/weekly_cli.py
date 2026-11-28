@@ -11,9 +11,11 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 from types import SimpleNamespace
 from typing import Any
 
+_JOB = "weekly-reel"
 WEEKLY_TOOL_NAME = "reel_run_weekly"
 WEEKLY_TOOL_SCHEMA: dict[str, Any] = {
     "name": WEEKLY_TOOL_NAME,
@@ -137,12 +139,20 @@ class StrictHostWriter:
             raise
 
 
+def _ensure_repo_on_path() -> None:
+    """Ensure top-level ``adapters``/``scripts`` resolve under directory-installed plugins."""
+    repo = str(Path(__file__).resolve().parents[2])
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+
+
 def is_qualified_strict_writer_route(
     provider: str,
     model: str,
     reasoning_effort: str | None,
 ) -> bool:
     """Match Hermes's fail-closed strict writer admission rules before planning."""
+    _ensure_repo_on_path()
     from scripts.weekly_rehearsal import explicit_route
 
     if not explicit_route(provider) or not explicit_route(model):
@@ -216,6 +226,7 @@ def _execute_weekly(
     ctx: Any,
     _inert_writer: InertStrictWriter | None = None,
 ) -> tuple[dict[str, Any], int]:
+    _ensure_repo_on_path()
     from adapters.hermes.reel_cli import register_cli, reel_command
     from scripts.weekly_rehearsal import JOB, explicit_route, run_weekly
 
@@ -306,9 +317,7 @@ def weekly_command(
 
 
 def _refused_json(reason: str | None = None) -> str:
-    from scripts.weekly_rehearsal import JOB
-
-    payload: dict[str, Any] = {"job": JOB, "phase": "refused"}
+    payload: dict[str, Any] = {"job": _JOB, "phase": "refused"}
     if reason is not None:
         payload["reason"] = reason
     return json.dumps(payload, sort_keys=True)

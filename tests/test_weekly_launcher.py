@@ -559,4 +559,29 @@ def test_plugin_register_exposes_cli_and_declared_weekly_tool():
         reel_cli.bind(None)
 
 
+def test_weekly_tool_handler_works_without_repo_on_sys_path(monkeypatch):
+    import sys
+    from pathlib import Path
+    from test_weekly_rehearsal import REPO_ROOT
+    from adapters.hermes.weekly_cli import is_qualified_strict_writer_route, weekly_tool_handler
+
+    repo_resolved = str(REPO_ROOT.resolve())
+    filtered_path = [
+        entry for entry in sys.path
+        if entry and str(Path(entry).resolve()) != repo_resolved
+    ]
+    monkeypatch.setattr(sys, 'path', filtered_path)
+    monkeypatch.delitem(sys.modules, 'scripts.weekly_rehearsal', raising=False)
+    monkeypatch.delitem(sys.modules, 'scripts', raising=False)
+
+    fake_ctx = SimpleNamespace(
+        current_cron_execution=lambda: None,
+        get_config=lambda _k, _d=None: None,
+    )
+    payload = json.loads(weekly_tool_handler({}, ctx=fake_ctx))
+    assert payload == {'job': 'weekly-reel', 'phase': 'refused', 'reason': 'untrusted_cron_execution'}
+    assert is_qualified_strict_writer_route('openai-codex', 'gpt-6.2-astra', 'high') is True
+    assert str(REPO_ROOT) in sys.path or repo_resolved in sys.path
+
+
 from test_weekly_rehearsal import weekly  # noqa: E402,F401
