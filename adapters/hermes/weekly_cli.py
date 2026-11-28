@@ -259,7 +259,7 @@ def _execute_weekly(
         utc_occurrence = parsed_occurrence.astimezone(timezone.utc)
         run_key = utc_occurrence.strftime("%G-W%V")
 
-        bound = SimpleNamespace(llm=writer, dispatch_tool=ctx.dispatch_tool)
+        bound = SimpleNamespace(llm=writer, vision_llm=ctx.llm, dispatch_tool=ctx.dispatch_tool)
         parser = argparse.ArgumentParser()
         register_cli(parser)
 

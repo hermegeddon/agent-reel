@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PIL import Image
 
-from canon.letterer import BODY_FONT, TITLE_FONT, letter_panel
+from canon.letterer import BODY_FONT, TITLE_FONT, letter_panel, sanitize_for_font
 
 
 def _blank(w=1536, h=1024):
@@ -95,3 +95,23 @@ def test_a_balloon_tail_never_crosses_another_balloon():
                 continue
             inside = box[0] <= tip[0] <= box[2] and box[1] <= tip[1] <= box[3]
             assert not inside, f"tail tip {tip} lands inside another balloon {box}"
+
+
+def test_sanitize_for_font_strips_unsupported_emoji_and_maps_arrows():
+    assert sanitize_for_font("Please proceed ❤️", BODY_FONT) == "Please proceed"
+    assert sanitize_for_font("Ship it 🚀!", BODY_FONT) == "Ship it!"
+    assert sanitize_for_font("plan → render", BODY_FONT) == "plan -> render"
+    assert sanitize_for_font("❤️🚀", BODY_FONT) == ""
+
+
+def test_letter_panel_handles_emoji_in_dialogue_and_drops_emoji_only_lines():
+    im, report = letter_panel(
+        _blank(),
+        heads=HEADS,
+        free=FREE,
+        caption="Shipped cleanly 🚀",
+        lines=[("Sahil", "Please proceed ❤️"), ("Kensei", "❤️")],
+    )
+    assert report.complete
+    assert report.placed == ["Sahil"]
+    assert im.size == (1536, 1024)

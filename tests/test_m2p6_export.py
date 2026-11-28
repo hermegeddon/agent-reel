@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import json
 
+import pytest
 from PIL import Image
 
-from canon.export import DISCORD_MAX_BYTES, SOCIAL_SIZES, caption_draft, export_episode
+from canon.export import DISCORD_MAX_BYTES, SOCIAL_SIZES, caption_draft, compose, compose_pages, export_episode
 
 IR = {
     "episode_id": "ev_1",
@@ -37,3 +39,30 @@ def test_export_set_sizes_and_sidecar(tmp_path):
 def test_caption_draft_uses_only_episode_text():
     draft = caption_draft("Title", {"panels": [{"caption": "Only this."}], "cliffhanger": False})
     assert draft == "Title\n\nOnly this.\n\n#HermesAgent"
+
+
+def _assert_header_margins_unclipped(img: Image.Image, *, head: int, gap: int) -> None:
+    w, _ = img.size
+    margin = max(2, gap // 2)
+    left = img.crop((0, 0, margin, head))
+    right = img.crop((w - margin, 0, w, head))
+    center = img.crop((gap, 0, w - gap, head))
+    assert left.getcolors(maxcolors=2) == [(left.size[0] * left.size[1], (255, 255, 255))]
+    assert right.getcolors(maxcolors=2) == [(right.size[0] * right.size[1], (255, 255, 255))]
+    assert center.getextrema() != ((255, 255), (255, 255), (255, 255))
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Sanitized launcher checkpoint passes source",
+        "Very long comic episode title that must auto-fit cleanly inside margins ❤️",
+    ],
+)
+def test_long_title_never_clips_horizontal_margins(title):
+    panel = Image.new("RGB", (1536, 1024), (200, 200, 200))
+    strip = compose([panel], cols=1, title=title)
+    _assert_header_margins_unclipped(strip, head=260, gap=28)
+
+    pages = compose_pages([panel], roles=["setup"], title=title)
+    _assert_header_margins_unclipped(pages[0], head=int(2400 * 0.09), gap=max(12, 2400 // 100))

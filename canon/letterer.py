@@ -14,9 +14,11 @@ covering faces or protected action regions:
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 import textwrap
+import unicodedata
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -250,6 +252,54 @@ def _colour(value: str) -> bool:
 
 def _font(path: Path, size: float) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(str(path), max(10, int(size)))
+
+
+_ASCII_REPLACEMENTS = {
+    "\u2192": "->",
+    "\u2190": "<-",
+    "\u2194": "<->",
+    "\u21d2": "=>",
+    "\u2264": "<=",
+    "\u2265": ">=",
+    "\u2260": "!=",
+}
+
+
+@functools.lru_cache(maxsize=8)
+def _glyph_probe(font_path: Path) -> tuple[ImageFont.FreeTypeFont, bytes]:
+    font = ImageFont.truetype(str(font_path), 32)
+    return font, bytes(font.getmask("\uffff"))
+
+
+def sanitize_for_font(text: str, font_path: Path = BODY_FONT) -> str:
+    """Strip emoji, variation selectors, and glyphs missing from ``font_path`` so tofu boxes never draw."""
+    normalized = text or ""
+    for src, dst in _ASCII_REPLACEMENTS.items():
+        if src in normalized:
+            normalized = normalized.replace(src, dst)
+
+    font, notdef = _glyph_probe(font_path)
+    kept: list[str] = []
+    dropped = False
+    for ch in normalized:
+        cp = ord(ch)
+        cat = unicodedata.category(ch)
+        if 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF or cat == "Cf":
+            dropped = True
+            continue
+        if ch.isspace():
+            kept.append(ch)
+            continue
+        mask = bytes(font.getmask(ch))
+        if (notdef and mask == notdef) or (cat == "So" and not mask):
+            dropped = True
+            continue
+        kept.append(ch)
+
+    cleaned = " ".join("".join(kept).split())
+    if dropped:
+        cleaned = re.sub(r"\s+([,.!?;:])", r"\1", cleaned)
+    return cleaned
 
 
 def _balloon_dims(tw: float, th: float, scale: float, *, is_rect: bool) -> tuple[int, int]:
@@ -556,8 +606,12 @@ def letter_panel(
     comms_lower = {name.lower() for name in comms}
 
     report = LetterReport()
-    active_caption = " ".join((caption or "").split())
-    active_lines = [(spk, " ".join((txt or "").split())) for spk, txt in lines]
+    active_caption = sanitize_for_font(caption or "", body_font)
+    active_lines = [
+        (spk, cleaned)
+        for spk, txt in lines
+        if (cleaned := sanitize_for_font(txt or "", body_font))
+    ]
     if allow_shorten:
         active_caption, active_lines, compacted, caption_omitted, notes = compact_panel_dialogue(
             active_caption, active_lines

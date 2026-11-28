@@ -584,4 +584,57 @@ def test_weekly_tool_handler_works_without_repo_on_sys_path(monkeypatch):
     assert str(REPO_ROOT) in sys.path or repo_resolved in sys.path
 
 
+def test_weekly_command_separates_strict_writer_from_native_vision_llm(weekly, monkeypatch, capsys):
+    from canon import providers
+    from adapters.hermes.weekly_cli import weekly_command
+
+    args, harness, _calls = weekly
+    recorded = []
+    vision_calls = []
+    strict_base = _make_strict_host_llm(harness, recorded)
+
+    def complete_structured(**kwargs):
+        vision_calls.append(kwargs)
+        inner = json.loads(
+            harness.dispatch_tool(
+                'vision_analyze',
+                {'image_url': kwargs['input'][0]['url'], 'question': kwargs['instructions']},
+            )
+        )
+        return SimpleNamespace(parsed=json.loads(inner['analysis']), text='')
+
+    def dispatch_multimodal(tool, payload):
+        if tool == 'vision_analyze':
+            return json.dumps({
+                '_multimodal': True,
+                'content': [
+                    {'type': 'text', 'text': 'Image loaded.'},
+                    {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,synthetic'}},
+                ],
+            })
+        return harness.dispatch_tool(tool, payload)
+
+    original = providers.make_generator
+
+    def generate(source, **kwargs):
+        return original(source, **kwargs, transport=harness.transport, env={'OPENAI_API_KEY': 'synthetic'})
+
+    monkeypatch.setattr(providers, 'make_generator', generate)
+    host_llm = SimpleNamespace(complete=strict_base.complete, complete_structured=complete_structured)
+    bound = dict(
+        args,
+        writer_provider='openai-codex',
+        writer_model='gpt-6.2-astra',
+        writer_reasoning_effort='high',
+    )
+    rc = weekly_command(
+        _entry_args(bound),
+        ctx=SimpleNamespace(llm=host_llm, dispatch_tool=dispatch_multimodal),
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)['phase'] == 'complete'
+    assert recorded and all(c['strict_route'] is True for c in recorded)
+    assert vision_calls and all(c['purpose'] == 'agent-reel-vision' for c in vision_calls)
+
+
 from test_weekly_rehearsal import weekly  # noqa: E402,F401

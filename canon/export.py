@@ -17,13 +17,14 @@ The caption draft and the sidecar carry only post-gate text. The sidecar keeps t
 from __future__ import annotations
 
 import json
+import textwrap
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
 
-from canon.letterer import BODY_FONT, TITLE_FONT
+from canon.letterer import BODY_FONT, TITLE_FONT, sanitize_for_font
 
 SOCIAL_SIZES = {
     "x-wide": ((1600, 900), 3),
@@ -43,6 +44,51 @@ class ExportSet:
         return {"files": {k: str(v) for k, v in self.files.items()}, "caption_draft": self.caption_draft}
 
 
+def _draw_title(
+    draw: ImageDraw.ImageDraw,
+    title: str,
+    *,
+    width: int,
+    head: int,
+    gap: int,
+    start_size: int,
+    y_center: float,
+) -> None:
+    """Fit ``title`` inside ``[gap, width - gap]`` by shrinking or wrapping onto two lines."""
+    clean = sanitize_for_font(title, TITLE_FONT) or "Agent Reel"
+    max_height = max(24, int(head * 0.85))
+    min_single = max(24, int(start_size * 0.45))
+
+    for size in range(start_size, min_single - 1, -2):
+        font = ImageFont.truetype(str(TITLE_FONT), size)
+        bbox = draw.textbbox((width / 2, y_center), clean, font=font, anchor="mm")
+        if bbox[0] >= gap and bbox[2] <= width - gap and (bbox[3] - bbox[1]) <= max_height:
+            draw.text((width / 2, y_center), clean, font=font, fill="black", anchor="mm")
+            return
+
+    for size in range(min_single, 19, -2):
+        font = ImageFont.truetype(str(TITLE_FONT), size)
+        spacing = max(4, size // 8)
+        for wrap_w in range(max(12, len(clean) // 2 + 6), 11, -2):
+            wrapped = textwrap.fill(clean, width=wrap_w)
+            if wrapped.count("\n") > 1:
+                continue
+            bbox = draw.multiline_textbbox(
+                (width / 2, y_center), wrapped, font=font, align="center", spacing=spacing, anchor="mm"
+            )
+            if bbox[0] >= gap and bbox[2] <= width - gap and (bbox[3] - bbox[1]) <= max_height:
+                draw.multiline_text(
+                    (width / 2, y_center), wrapped, font=font, fill="black", align="center", spacing=spacing, anchor="mm"
+                )
+                return
+
+    font = ImageFont.truetype(str(TITLE_FONT), 20)
+    wrapped = textwrap.fill(clean, width=24)
+    draw.multiline_text(
+        (width / 2, y_center), wrapped, font=font, fill="black", align="center", spacing=4, anchor="mm"
+    )
+
+
 def compose(panels: Sequence[Image.Image], cols: int, title: str, footer: str = "", credit: str = "") -> Image.Image:
     if not panels:
         raise ValueError("no panels to compose")
@@ -60,9 +106,8 @@ def compose(panels: Sequence[Image.Image], cols: int, title: str, footer: str = 
         height = head + sum(p.size[1] for p in resized) + (len(resized) + 1) * gap + foot
         page = Image.new("RGB", (width, height), "white")
         draw = ImageDraw.Draw(page)
-        title_font = ImageFont.truetype(str(TITLE_FONT), max(24, int(120 * scale)))
         small = ImageFont.truetype(str(BODY_FONT), max(14, int(32 * scale)))
-        draw.text((width / 2, head / 2 + 10), title, font=title_font, fill="black", anchor="mm")
+        _draw_title(draw, title, width=width, head=head, gap=gap, start_size=max(24, int(120 * scale)), y_center=head / 2 + 10)
         y = head + gap
         for panel in resized:
             w, h = panel.size
@@ -81,9 +126,8 @@ def compose(panels: Sequence[Image.Image], cols: int, title: str, footer: str = 
     height = head + rows * ph + (rows + 1) * gap + foot
     page = Image.new("RGB", (width, height), "white")
     draw = ImageDraw.Draw(page)
-    title_font = ImageFont.truetype(str(TITLE_FONT), max(24, int(120 * scale)))
     small = ImageFont.truetype(str(BODY_FONT), max(14, int(32 * scale)))
-    draw.text((width / 2, head / 2 + 10), title, font=title_font, fill="black", anchor="mm")
+    _draw_title(draw, title, width=width, head=head, gap=gap, start_size=max(24, int(120 * scale)), y_center=head / 2 + 10)
     lone_last = cols > 1 and len(panels) % cols == 1
     for index, panel in enumerate(panels):
         r, c = divmod(index, cols)
@@ -155,7 +199,7 @@ def compose_pages(
     sizes = [p.size for p in panels]
     gap = max(12, width // 100)
     head, foot = int(width * 0.09), int(width * 0.05)
-    title_font = ImageFont.truetype(str(TITLE_FONT), max(24, int(width * 0.05)))
+    title_start_size = max(24, int(width * 0.05))
     small = ImageFont.truetype(str(BODY_FONT), max(14, int(width * 0.014)))
     pages_rows: list[list[tuple[list[int], int, list[int]]]] = [[]]
     used = 0
@@ -174,7 +218,7 @@ def compose_pages(
         page = Image.new("RGB", (width, top + content + foot), "white")
         draw = ImageDraw.Draw(page)
         if number == 1:
-            draw.text((width / 2, head / 2 + gap), title, font=title_font, fill="black", anchor="mm")
+            _draw_title(draw, title, width=width, head=head, gap=gap, start_size=title_start_size, y_center=head / 2 + gap)
         y = top + gap
         for row, height, widths in rows:
             x = (width - (sum(widths) + gap * (len(widths) - 1))) // 2

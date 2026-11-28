@@ -783,7 +783,7 @@ def render_command(args: argparse.Namespace, *, ctx: Any, default_dir: Callable[
             print(f"  - {problem}")
         return 1
 
-    ask = host_vision(dispatch)
+    ask = host_vision(dispatch, llm=getattr(ctx, "vision_llm", None) or getattr(ctx, "llm", None))
     if bound_kits is not None:
         descriptions = {name: getattr(bound_kits.get(name), "description", "") for name in cast}
     else:
