@@ -57,9 +57,41 @@ def _save(path: Path, state: dict) -> dict:
     return state
 
 
+def _is_structured_no_story(plan_dir: Path, rc: int) -> bool:
+    """Confirm a clean empty-window plan via structured metrics rather than stdout wording."""
+    if rc != 1:
+        return False
+    metrics_path = plan_dir / "metrics.json"
+    try:
+        metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return False
+    if not isinstance(metrics, dict):
+        return False
+    llm_usage = metrics.get("llm_usage")
+    writer = llm_usage.get("writer") if isinstance(llm_usage, dict) else None
+    if not isinstance(writer, dict):
+        return False
+    return (
+        metrics.get("outcome") == "no_story"
+        and metrics.get("outcome_reason") == "no_arc_in_window"
+        and type(metrics.get("arcs")) is int
+        and metrics.get("arcs") == 0
+        and metrics.get("episodes") == []
+        and type(metrics.get("panels")) is int
+        and metrics.get("panels") == 0
+        and type(metrics.get("quarantined")) is int
+        and metrics.get("quarantined") == 0
+        and metrics.get("problems") == ["no arc could be built from this window"]
+        and type(writer.get("calls")) is int
+        and writer.get("calls") == 0
+    )
+
+
 def run_weekly(*, root: Path, run_key: str, cast: Path, assets: Path,
                home: Path, occurrence: str, since: str, until: str,
                source: str, model: str, writer_provider: str, writer_model: str,
+               writer_reasoning_effort: str | None = None,
                invoke: Callable[[list[str]], int]) -> dict:
     """One job/week, fail closed on interrupted planning or ambiguous rendering.
 
@@ -79,6 +111,9 @@ def run_weekly(*, root: Path, run_key: str, cast: Path, assets: Path,
         raise ValueError('require seven UTC dates ending on the scheduled occurrence date')
     if source not in {'openai', 'gemini', 'fal'} or not all(
             explicit_route(x) for x in (model, writer_provider, writer_model)):
+        raise ValueError('explicit supported source and model bindings required')
+    if writer_reasoning_effort is not None and (
+            not isinstance(writer_reasoning_effort, str) or not explicit_route(writer_reasoning_effort)):
         raise ValueError('explicit supported source and model bindings required')
     occurrence = instant.isoformat()
     if not re.fullmatch(r"\d{4}-W(?:0[1-9]|[1-4]\d|5[0-3])", run_key):
@@ -116,7 +151,8 @@ def run_weekly(*, root: Path, run_key: str, cast: Path, assets: Path,
                    "planner_state": str(planner_state),
                    "occurrence": occurrence, "since": since, "until": until,
                    "source": source, "model": model,
-                   "writer_provider": writer_provider, "writer_model": writer_model}
+                   "writer_provider": writer_provider, "writer_model": writer_model,
+                   "writer_reasoning_effort": writer_reasoning_effort}
         if status.exists():
             state = json.loads(status.read_text(encoding="utf-8"))
             if state["binding"] != binding:
@@ -141,15 +177,7 @@ def run_weekly(*, root: Path, run_key: str, cast: Path, assets: Path,
             state["plan_rc"] = rc
             ir_path = run / "plan/script-ir-1.json"
             if not ir_path.exists():
-                # The current CLI returns before metrics.json on an empty window.
-                # Match its WHOLE observed zero-call response, never just rc=1 or
-                # missing IR. Any wording change fails closed as plan_failed.
-                empty_response = (
-                    "episodes: 0  panels: 0\n"
-                    "writer: ctx.llm, 0 calls, 0 prompt tokens, 0 completion tokens, "
-                    "max 0 prompt tokens in one call\nproblems:\n"
-                    "  - no arc could be built from this window\n")
-                empty = rc == 1 and plan_stdout == empty_response
+                empty = _is_structured_no_story(run / "plan", rc)
                 state["phase"] = "no_story" if empty else "plan_failed"
                 return _save(status, state)
             if rc != 0:

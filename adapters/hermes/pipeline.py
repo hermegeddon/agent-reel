@@ -778,6 +778,93 @@ def _episode_panel_beats(
     return panel_beats
 
 
+def _plan_outcome(
+    *,
+    ir: EpisodeIR | None,
+    arcs: Sequence[Any],
+    quarantined: int,
+    writer_calls: int,
+    cast_diagnostics: Sequence[str],
+    problems: Sequence[str],
+) -> tuple[str, str]:
+    """Classify plan outcome so automation never depends on exact CLI prose."""
+    if ir is not None and not problems:
+        return "planned", ""
+    problem_list = list(problems)
+    if (
+        ir is None
+        and not arcs
+        and quarantined == 0
+        and writer_calls == 0
+        and problem_list == ["no arc could be built from this window"]
+    ):
+        return "no_story", "no_arc_in_window"
+    if (
+        ir is None
+        and bool(arcs)
+        and quarantined == 0
+        and not cast_diagnostics
+        and problem_list == ["no episode could be planned"]
+    ):
+        return "no_episode", "no_eligible_episode"
+    return "failed", "problems"
+
+
+def _metrics_payload(
+    *,
+    window: Window,
+    config: PipelineConfig,
+    result: PipelineResult,
+    beats: Sequence[Any],
+    arcs: Sequence[Any],
+    ir: EpisodeIR | None,
+    memory_counts: Mapping[str, Any],
+) -> dict[str, Any]:
+    writer_usage = result.llm_usage.get("writer") if isinstance(result.llm_usage, Mapping) else {}
+    writer_calls = int(writer_usage.get("calls", 0) or 0) if isinstance(writer_usage, Mapping) else 0
+    outcome, outcome_reason = _plan_outcome(
+        ir=ir,
+        arcs=arcs,
+        quarantined=result.quarantined,
+        writer_calls=writer_calls,
+        cast_diagnostics=result.cast_diagnostics,
+        problems=result.problems,
+    )
+    return {
+        "generated_at": _now_iso(),
+        "window": {"since": window.since, "until": window.until, "days": config.days},
+        "outcome": outcome,
+        "outcome_reason": outcome_reason,
+        "events_ingested": result.events_ingested,
+        "events_with_text": result.events_with_text,
+        "gated": result.gated,
+        "quarantined": result.quarantined,
+        "beats": len(beats),
+        "arcs": len(arcs),
+        "panels": len(ir.panels) if ir is not None else 0,
+        "writer": ir.writer if ir is not None else "",
+        "grounding": result.grounding,
+        "episodes": result.episodes,
+        "llm_usage": result.llm_usage,
+        "stories": result.stories,
+        "skipped_stories": result.skipped_stories,
+        "threads": result.threads,
+        "title": result.title,
+        "header_title": ir.logline if ir is not None else "",
+        "header_title_words": len(ir.logline.split()) if ir is not None else 0,
+        "title_source": result.title_source,
+        "cast": result.cast,
+        "quarantine_rate": round(result.quarantine_rate, 4),
+        "primary_thread": (arcs[0].as_dict()["thread_kind"] if arcs else ""),
+        "causation_verified": (arcs[0].causation.get("verified") if arcs else None),
+        "gate": result.gate_report,
+        "cache": result.cache_stats,
+        "timings": result.timings,
+        "problems": result.problems,
+        "memory": memory_counts,
+    }
+
+
 def run_pipeline(
     config: PipelineConfig,
     *,
@@ -1018,6 +1105,29 @@ def run_pipeline(
 
         if not arcs:
             result.problems.append("no arc could be built from this window")
+            result.llm_usage = {
+                "redaction": getattr(client, "usage", lambda: {})(),
+                "writer": getattr(config.writer_llm, "usage", lambda: {})(),
+                "writer_endpoint": getattr(config.writer_llm, "name", "local"),
+            }
+            result.timings["total_s"] = round(time.time() - started, 2)
+            try:
+                write_json(
+                    config.data_dir / "metrics.json",
+                    _metrics_payload(
+                        window=window,
+                        config=config,
+                        result=result,
+                        beats=beats,
+                        arcs=arcs,
+                        ir=None,
+                        memory_counts={"files": 0, "facts": 0},
+                    ),
+                    gate,
+                )
+            except EvidenceLeak as exc:
+                result.problems.append(f"evidence refused: {exc}")
+            result.artifacts = {"metrics.json": "metrics.json"}
             return result
 
         # Round 3 item 3: a script never shows a redaction marker. Every masked value
@@ -1702,37 +1812,15 @@ def run_pipeline(
             write_text(script_path, markdown, gate, max_chars=MAX_SCRIPT_CHARS)
             write_json(
                 config.data_dir / "metrics.json",
-                {
-                    "generated_at": _now_iso(),
-                    "window": {"since": window.since, "until": window.until, "days": config.days},
-                    "events_ingested": result.events_ingested,
-                    "events_with_text": result.events_with_text,
-                    "gated": result.gated,
-                    "quarantined": result.quarantined,
-                    "beats": len(beats),
-                    "arcs": len(arcs),
-                    "panels": len(ir.panels) if ir is not None else 0,
-                    "writer": ir.writer if ir is not None else "",
-                    "grounding": result.grounding,
-                    "episodes": result.episodes,
-                    "llm_usage": result.llm_usage,
-                    "stories": result.stories,
-                    "skipped_stories": result.skipped_stories,
-                    "threads": result.threads,
-                    "title": result.title,
-                    "header_title": ir.logline if ir is not None else "",
-                    "header_title_words": len(ir.logline.split()) if ir is not None else 0,
-                    "title_source": result.title_source,
-                    "cast": result.cast,
-                    "quarantine_rate": round(result.quarantine_rate, 4),
-                    "primary_thread": (arcs[0].as_dict()["thread_kind"] if arcs else ""),
-                    "causation_verified": (arcs[0].causation.get("verified") if arcs else None),
-                    "gate": result.gate_report,
-                    "cache": result.cache_stats,
-                    "timings": result.timings,
-                    "problems": result.problems,
-                    "memory": memory_counts,
-                },
+                _metrics_payload(
+                    window=window,
+                    config=config,
+                    result=result,
+                    beats=beats,
+                    arcs=arcs,
+                    ir=ir,
+                    memory_counts=memory_counts,
+                ),
                 gate,
             )
         except EvidenceLeak as exc:

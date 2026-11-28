@@ -47,6 +47,8 @@ def _entry_args(args):
                       ('until', 'until'), ('source', 'source'), ('model', 'model'),
                       ('writer_provider', 'writer-provider'), ('writer_model', 'writer-model')]:
         argv += ['--' + flag, str(args[key])]
+    if args.get('writer_reasoning_effort') is not None:
+        argv += ['--writer-reasoning-effort', str(args['writer_reasoning_effort'])]
     return parser.parse_args(argv)
 
 
@@ -205,6 +207,356 @@ def test_inert_strict_primary_failure_does_not_route_again(weekly, capsys):
     assert rc == 2
     assert 'PRIVATE' not in capsys.readouterr().out
     assert harness.image_calls == []
+
+
+def _make_strict_host_llm(harness, recorded_calls, *, error: BaseException | None = None):
+    def complete(
+        messages,
+        *,
+        provider=None,
+        model=None,
+        temperature=None,
+        max_tokens=None,
+        timeout=None,
+        agent_id=None,
+        profile=None,
+        purpose=None,
+        task=None,
+        strict_route=False,
+        reasoning_effort=None,
+    ):
+        call_record = {
+            'provider': provider,
+            'model': model,
+            'strict_route': strict_route,
+            'reasoning_effort': reasoning_effort,
+            'task': task,
+            'profile': profile,
+        }
+        recorded_calls.append(call_record)
+        if error is not None:
+            raise error
+        text = messages[1]['content']
+        prompt, tail = text.split('\n\nInput JSON:\n', 1)
+        payload, _, hint = tail.partition('\n\nResponse shape:\n')
+        answer = harness.llm_complete_json(
+            prompt=prompt,
+            payload=json.loads(payload),
+            schema_hint=json.loads(hint) if hint else None,
+        )
+        return SimpleNamespace(text=json.dumps(answer), usage=None)
+
+    return SimpleNamespace(complete=complete)
+
+
+@pytest.mark.parametrize(
+    'llm_factory,extra_args',
+    [
+        (lambda: SimpleNamespace(complete=lambda **kw: None), {}),
+        (
+            lambda: SimpleNamespace(
+                complete=lambda messages, *, provider=None, model=None, max_tokens=None, timeout=None: None
+            ),
+            {'writer_provider': 'deepseek', 'writer_model': 'deepseek-chat'},
+        ),
+        (
+            lambda: SimpleNamespace(
+                complete=lambda messages, *, provider=None, model=None, strict_route=True: None
+            ),
+            {'writer_provider': 'deepseek', 'writer_model': 'deepseek-chat'},
+        ),
+        (
+            lambda: SimpleNamespace(
+                complete=lambda messages, *, provider=None, model=None, strict_route=False: None
+            ),
+            {
+                'writer_provider': 'openai-codex',
+                'writer_model': 'gpt-6.2-astra',
+                'writer_reasoning_effort': 'high',
+            },
+        ),
+    ],
+)
+def test_non_strict_or_partial_host_llm_refuses_before_private_work(
+    weekly, capsys, llm_factory, extra_args
+):
+    from adapters.hermes.weekly_cli import weekly_command
+
+    args, harness, _calls = weekly
+    bound_args = dict(args, **extra_args)
+    rc = weekly_command(
+        _entry_args(bound_args),
+        ctx=SimpleNamespace(llm=llm_factory(), dispatch_tool=harness.dispatch_tool),
+    )
+    assert rc == 2
+    assert json.loads(capsys.readouterr().out)['reason'] == 'strict_writer_route_unavailable'
+    assert harness.llm_calls == harness.image_calls == []
+    assert not bound_args['root'].exists()
+
+
+@pytest.mark.parametrize(
+    'provider,model,effort',
+    [
+        ('deepseek', 'deepseek-chat', None),
+        ('openai-codex', 'gpt-6.2-astra', 'high'),
+    ],
+)
+def test_strict_host_writer_admits_qualified_routes_end_to_end(
+    weekly, monkeypatch, capsys, provider, model, effort
+):
+    from canon import providers
+
+    args, harness, _calls = weekly
+    recorded = []
+    strict_llm = _make_strict_host_llm(harness, recorded)
+    original = providers.make_generator
+
+    def generate(source, **kwargs):
+        return original(source, **kwargs, transport=harness.transport, env={'OPENAI_API_KEY': 'synthetic'})
+
+    monkeypatch.setattr(providers, 'make_generator', generate)
+    reel_cli.bind(SimpleNamespace(llm=strict_llm, dispatch_tool=harness.dispatch_tool))
+    try:
+        parser = argparse.ArgumentParser()
+        reel_cli.register_cli(parser)
+        bound = dict(
+            args,
+            writer_provider=provider,
+            writer_model=model,
+            writer_reasoning_effort=effort,
+        )
+        parsed = _entry_args(bound)
+        assert parsed.func(parsed) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload['phase'] == 'complete'
+        assert 0 < len(harness.image_calls) <= 6
+        assert recorded
+        assert all(
+            c['strict_route'] is True
+            and c['provider'] == provider
+            and c['model'] == model
+            and c['reasoning_effort'] == effort
+            and c['task'] is None
+            and c['profile'] is None
+            for c in recorded
+        )
+        before = len(recorded), len(harness.image_calls), len(harness.vision_calls)
+        assert parsed.func(parsed) == 0
+        assert json.loads(capsys.readouterr().out)['phase'] == 'complete'
+        assert (len(recorded), len(harness.image_calls), len(harness.vision_calls)) == before
+    finally:
+        reel_cli.bind(None)
+
+
+@pytest.mark.parametrize(
+    'provider,model,effort',
+    [
+        ('openai-codex', 'gpt-6.2-astra', None),
+        ('openai-codex', 'gpt-5.5', 'high'),
+        ('openai-codex', 'gpt-6.2-astra', 'medium'),
+        ('deepseek', 'deepseek-chat', 'high'),
+        ('deepseek', 'latest', None),
+        ('openrouter', 'deepseek/deepseek-chat', None),
+    ],
+)
+def test_unqualified_strict_route_refused_before_private_work(
+    weekly, capsys, provider, model, effort
+):
+    from adapters.hermes.weekly_cli import weekly_command
+
+    args, harness, _calls = weekly
+    recorded = []
+    strict_llm = _make_strict_host_llm(harness, recorded)
+    bound = dict(
+        args,
+        writer_provider=provider,
+        writer_model=model,
+        writer_reasoning_effort=effort,
+    )
+    rc = weekly_command(
+        _entry_args(bound),
+        ctx=SimpleNamespace(llm=strict_llm, dispatch_tool=harness.dispatch_tool),
+    )
+    assert rc == 2
+    assert json.loads(capsys.readouterr().out)['reason'] == 'strict_writer_route_unavailable'
+    assert recorded == []
+    assert harness.llm_calls == harness.image_calls == []
+    assert not bound['root'].exists()
+
+
+def test_strict_host_primary_failure_latches_without_retry(weekly, capsys):
+    args, harness, _calls = weekly
+    recorded = []
+    strict_llm = _make_strict_host_llm(harness, recorded, error=TimeoutError('PRIVATE host timeout'))
+    reel_cli.bind(SimpleNamespace(llm=strict_llm, dispatch_tool=harness.dispatch_tool))
+    try:
+        bound = dict(
+            args,
+            writer_provider='openai-codex',
+            writer_model='gpt-6.2-astra',
+            writer_reasoning_effort='high',
+        )
+        parsed = _entry_args(bound)
+        rc = parsed.func(parsed)
+        assert rc == 2
+        output = capsys.readouterr()
+        assert json.loads(output.out)['phase'] == 'refused'
+        assert 'PRIVATE' not in output.out + output.err
+        assert len(recorded) == 1
+        assert harness.image_calls == []
+    finally:
+        reel_cli.bind(None)
+
+
+def _weekly_plugin_cfg(args, **overrides):
+    cfg = {
+        'job_id': 'weekly-synthetic-job',
+        'root': str(args['root']),
+        'cast_config': str(args['cast']),
+        'assets_dir': str(args['assets']),
+        'home': str(args['home']),
+        'source': args['source'],
+        'model': args['model'],
+        'writer_provider': 'openai-codex',
+        'writer_model': 'gpt-6.2-astra',
+        'writer_reasoning_effort': 'high',
+        'profile': 'default',
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+@pytest.mark.parametrize(
+    'case,expected_reason',
+    [
+        ('unexpected_args', 'unexpected_tool_arguments'),
+        ('outside_cron', 'untrusted_cron_execution'),
+        ('direct_manual', 'untrusted_cron_execution'),
+        ('missing_instant', 'untrusted_cron_execution'),
+        ('missing_config', 'weekly_config_unconfigured'),
+        ('job_mismatch', 'cron_job_mismatch'),
+        ('profile_mismatch', 'cron_profile_mismatch'),
+    ],
+)
+def test_weekly_tool_refuses_untrusted_execution_or_config(weekly, case, expected_reason):
+    from adapters.hermes.weekly_cli import weekly_tool_handler
+
+    args, harness, _calls = weekly
+    recorded = []
+    strict_llm = _make_strict_host_llm(harness, recorded)
+    exec_obj = SimpleNamespace(
+        job_id='weekly-synthetic-job',
+        job_name='Synthetic Weekly',
+        execution_id='exec-1',
+        source='builtin',
+        scheduled_instant='2026-11-27T18:00:00-05:00',
+        started_at='2026-11-27T23:00:05+00:00',
+        profile='default',
+    )
+    cfg = _weekly_plugin_cfg(args)
+    tool_args = {}
+    if case == 'unexpected_args':
+        tool_args = {'occurrence': '2026-11-27T23:00:00Z'}
+    elif case == 'outside_cron':
+        exec_obj = None
+    elif case == 'direct_manual':
+        exec_obj.source = 'direct'
+        exec_obj.scheduled_instant = None
+    elif case == 'missing_instant':
+        exec_obj.scheduled_instant = None
+    elif case == 'missing_config':
+        cfg = None
+    elif case == 'job_mismatch':
+        exec_obj.job_id = 'other-job'
+    elif case == 'profile_mismatch':
+        exec_obj.profile = 'other-profile'
+
+    ctx = SimpleNamespace(
+        llm=strict_llm,
+        dispatch_tool=harness.dispatch_tool,
+        current_cron_execution=lambda: exec_obj,
+        get_config=lambda key, default=None: cfg if key == 'weekly' else default,
+    )
+    payload = json.loads(weekly_tool_handler(tool_args, ctx=ctx))
+    assert payload == {'job': 'weekly-reel', 'phase': 'refused', 'reason': expected_reason}
+    assert recorded == []
+    assert harness.llm_calls == harness.image_calls == []
+    assert not args['root'].exists()
+
+
+def test_weekly_tool_executes_from_trusted_cron_execution_end_to_end(weekly, monkeypatch):
+    from canon import providers
+    from adapters.hermes.weekly_cli import weekly_tool_handler
+
+    args, harness, _calls = weekly
+    recorded = []
+    strict_llm = _make_strict_host_llm(harness, recorded)
+    original = providers.make_generator
+
+    def generate(source, **kwargs):
+        return original(source, **kwargs, transport=harness.transport, env={'OPENAI_API_KEY': 'synthetic'})
+
+    monkeypatch.setattr(providers, 'make_generator', generate)
+    exec_obj = SimpleNamespace(
+        job_id='weekly-synthetic-job',
+        job_name='Synthetic Weekly',
+        execution_id='exec-1',
+        source='builtin',
+        scheduled_instant='2026-11-27T18:00:00-05:00',
+        started_at='2026-11-27T23:00:05+00:00',
+        profile='default',
+    )
+    cfg = _weekly_plugin_cfg(args)
+    ctx = SimpleNamespace(
+        llm=strict_llm,
+        dispatch_tool=harness.dispatch_tool,
+        current_cron_execution=lambda: exec_obj,
+        get_config=lambda key, default=None: cfg if key == 'weekly' else default,
+    )
+    payload = json.loads(weekly_tool_handler({}, ctx=ctx))
+    assert payload == {'job': 'weekly-reel', 'phase': 'complete', 'run_key': '2026-W48'}
+    assert 0 < len(harness.image_calls) <= 6
+    assert recorded and all(
+        c['provider'] == 'openai-codex'
+        and c['model'] == 'gpt-6.2-astra'
+        and c['reasoning_effort'] == 'high'
+        and c['strict_route'] is True
+        for c in recorded
+    )
+    status = json.loads((args['root'] / 'weekly-reel/2026-W48/status.json').read_text(encoding='utf-8'))
+    assert status['binding']['since'] == '2026-11-20'
+    assert status['binding']['until'] == '2026-11-27'
+    assert status['binding']['occurrence'] == '2026-11-27T23:00:00+00:00'
+    assert status['binding']['writer_reasoning_effort'] == 'high'
+
+    before = len(recorded), len(harness.image_calls), len(harness.vision_calls)
+    replay = json.loads(weekly_tool_handler(None, ctx=ctx))
+    assert replay == payload
+    assert (len(recorded), len(harness.image_calls), len(harness.vision_calls)) == before
+
+
+def test_plugin_register_exposes_cli_and_declared_weekly_tool():
+    import importlib.util
+    from test_weekly_rehearsal import REPO_ROOT
+
+    spec = importlib.util.spec_from_file_location('reel_plugin_entry', REPO_ROOT / '__init__.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cli_calls = []
+    tool_calls = []
+    fake_ctx = SimpleNamespace(
+        register_cli_command=lambda **kw: cli_calls.append(kw),
+        register_tool=lambda **kw: tool_calls.append(kw),
+    )
+    try:
+        module.register(fake_ctx)
+        assert [c['name'] for c in cli_calls] == ['reel']
+        assert [t['name'] for t in tool_calls] == ['reel_run_weekly']
+        schema = tool_calls[0]['schema']
+        assert schema['parameters']['properties'] == {}
+        assert schema['parameters']['additionalProperties'] is False
+    finally:
+        reel_cli.bind(None)
 
 
 from test_weekly_rehearsal import weekly  # noqa: E402,F401

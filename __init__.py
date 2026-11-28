@@ -18,8 +18,18 @@ from __future__ import annotations
 def register(ctx) -> None:
     try:
         from .adapters.hermes.reel_cli import bind, reel_command, register_cli
+        from .adapters.hermes.weekly_cli import (
+            WEEKLY_TOOL_NAME,
+            WEEKLY_TOOL_SCHEMA,
+            weekly_tool_handler,
+        )
     except ImportError:  # dev checkout, or the host's capability probe
         from adapters.hermes.reel_cli import bind, reel_command, register_cli  # type: ignore[no-redef]
+        from adapters.hermes.weekly_cli import (  # type: ignore[no-redef]
+            WEEKLY_TOOL_NAME,
+            WEEKLY_TOOL_SCHEMA,
+            weekly_tool_handler,
+        )
 
     bind(ctx)
     _register_blueprints(ctx)
@@ -33,6 +43,15 @@ def register(ctx) -> None:
             "the plan is written to the directory you name, and the writer runs on ctx.llm."
         ),
     )
+    register_tool = getattr(ctx, "register_tool", None)
+    if callable(register_tool):
+        register_tool(
+            name=WEEKLY_TOOL_NAME,
+            toolset="agent-reel",
+            schema=WEEKLY_TOOL_SCHEMA,
+            handler=lambda args=None: weekly_tool_handler(args, ctx=ctx),
+            description=WEEKLY_TOOL_SCHEMA["description"],
+        )
 
 
 #: D7 (amended): an optional daily or weekly strip. A blueprint is only a template in the

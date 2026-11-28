@@ -212,7 +212,95 @@ def test_empty_week_is_no_story_without_render(weekly):
     assert [argv[0] for argv in calls] == ["plan"]
     assert harness.image_calls == []
     assert harness.llm_calls == []
+    metrics = json.loads((args["root"] / "weekly-reel" / args["run_key"] / "plan/metrics.json").read_text())
+    assert metrics["outcome"] == "no_story"
+    assert metrics["outcome_reason"] == "no_arc_in_window"
+    assert metrics["arcs"] == 0
+    assert metrics["quarantined"] == 0
+    assert metrics["llm_usage"]["writer"]["calls"] == 0
     assert run_weekly(**args) == result
+    assert len(calls) == 1
+
+
+def test_structured_no_story_ignores_cli_stdout_wording(weekly):
+    import sqlite3
+    from scripts.weekly_rehearsal import run_weekly
+
+    args, harness, calls = weekly
+    with sqlite3.connect(args["home"] / "state.db") as conn:
+        conn.execute("DELETE FROM messages")
+        conn.execute("DELETE FROM sessions")
+    invoke = args["invoke"]
+
+    def noisy_invoke(argv):
+        rc = invoke(argv)
+        print("changed diagnostic formatting without breaking structured metrics")
+        return rc
+
+    result = run_weekly(**dict(args, invoke=noisy_invoke))
+    assert result["phase"] == "no_story"
+    assert harness.image_calls == []
+    assert [argv[0] for argv in calls] == ["plan"]
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    ["missing", "malformed", "outcome", "quarantined", "writer_calls", "problems"],
+)
+def test_non_no_story_metrics_fail_closed_as_plan_failed(weekly, tamper):
+    import sqlite3
+    from scripts.weekly_rehearsal import run_weekly
+
+    args, harness, calls = weekly
+    with sqlite3.connect(args["home"] / "state.db") as conn:
+        conn.execute("DELETE FROM messages")
+        conn.execute("DELETE FROM sessions")
+    invoke = args["invoke"]
+    metrics_path = args["root"] / "weekly-reel" / args["run_key"] / "plan/metrics.json"
+
+    def tampered_invoke(argv):
+        rc = invoke(argv)
+        if argv[0] == "plan":
+            if tamper == "missing":
+                metrics_path.unlink()
+            elif tamper == "malformed":
+                metrics_path.write_text("{broken json", encoding="utf-8")
+            else:
+                metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+                if tamper == "outcome":
+                    metrics["outcome"] = "failed"
+                elif tamper == "quarantined":
+                    metrics["quarantined"] = 1
+                elif tamper == "writer_calls":
+                    metrics["llm_usage"]["writer"]["calls"] = 1
+                elif tamper == "problems":
+                    metrics["problems"].append("unexpected failure")
+                metrics_path.write_text(json.dumps(metrics), encoding="utf-8")
+        return rc
+
+    result = run_weekly(**dict(args, invoke=tampered_invoke))
+    assert result["phase"] == "plan_failed"
+    assert harness.image_calls == []
+    assert len(calls) == 1
+
+
+def test_writer_reasoning_effort_is_bound_and_rejects_sentinels(weekly):
+    from scripts.weekly_rehearsal import run_weekly
+
+    args, harness, calls = weekly
+    with pytest.raises(ValueError, match="explicit supported"):
+        run_weekly(**dict(args, writer_reasoning_effort="auto"))
+    assert calls == []
+
+    (args["assets"] / "approvals.json").unlink()
+    result = run_weekly(**dict(args, writer_reasoning_effort="high"))
+    assert result["phase"] == "approval_refused"
+    assert result["binding"]["writer_reasoning_effort"] == "high"
+    with pytest.raises(ValueError, match="run inputs changed"):
+        run_weekly(**dict(args, writer_reasoning_effort="low"))
+    with pytest.raises(ValueError, match="run inputs changed"):
+        run_weekly(**args)
+    assert harness.image_calls == []
     assert len(calls) == 1
 
 

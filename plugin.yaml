@@ -17,7 +17,11 @@ python_dependencies:
   - "pillow>=10.0,<14"
 requires_hermes: ">=0.21.5"
 provides_hooks: []
-provides_tools: []
+provides_tools:
+  - reel_run_weekly
+capabilities:
+  - llm.provider_override
+  - llm.model_override
 #: Read through agent.secret_scope.get_secret (catalogue rule 11); the environment is only
 #: the fallback for a plain CLI run. None are needed for the `host` or `comfyui` routes.
 requires_env:
