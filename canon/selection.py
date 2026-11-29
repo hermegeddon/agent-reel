@@ -14,9 +14,10 @@ Ranking is by user involvement, a clear outcome, and size - in that order.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
+from canon.brief import _outcome_score, is_machine_wrapper, is_procedural_rubber_stamp
 from canon.events import (
     KIND_MESSAGE_ASSISTANT,
     KIND_MESSAGE_USER,
@@ -37,7 +38,7 @@ PLUMBING_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
         r"\bgovernance(-guard)?\b",
         r"\bdispatcher?\b",
         r"\bgave[ _]up\b",
-        r"\bretry|retries\b",
+        r"\b(?:dispatcher|gate|card|task|worker|claim)\b.*\b(?:retry|retries)\b|\b(?:retry|retries)\s+policy\b|\bafter\s+\d+\s+retries\b",
         r"\bblock[- ]loop\b",
         r"missing required (contract )?sections",
         r"^\s*(blocked|unblocked|claimed|completed|finished|created|todo|ready)\s*$",
@@ -231,9 +232,19 @@ def _session_candidates(events: Sequence[GatedEvent]) -> list[StoryCandidate]:
     out: list[StoryCandidate] = []
     for key, rows in grouped.items():
         rows.sort(key=lambda event: event.ts)
-        user_rows = [row for row in rows if row.kind == KIND_MESSAGE_USER and _event_text(row)]
+        user_rows = [
+            row
+            for row in rows
+            if row.kind == KIND_MESSAGE_USER
+            and _event_text(row)
+            and not is_machine_wrapper(_event_text(row))
+        ]
         assistant_rows = [
-            row for row in rows if row.kind == KIND_MESSAGE_ASSISTANT and _event_text(row)
+            row
+            for row in rows
+            if row.kind == KIND_MESSAGE_ASSISTANT
+            and _event_text(row)
+            and not is_machine_wrapper(_event_text(row))
         ]
         candidate = StoryCandidate(
             kind="session",
@@ -244,20 +255,37 @@ def _session_candidates(events: Sequence[GatedEvent]) -> list[StoryCandidate]:
             drama=drama_score([_event_text(row) for row in rows]),
         )
         if user_rows:
-            # The goal is the first thing the user actually asked for.
-            first = next(
-                (row for row in user_rows if len(_event_text(row)) >= 20 and not _event_text(row).startswith("/")),
-                user_rows[0],
+            # The goal is the first substantive thing the user actually asked for.
+            substantive_users = [
+                row
+                for row in user_rows
+                if len(_event_text(row)) >= 20
+                and not _event_text(row).startswith("/")
+                and not is_procedural_rubber_stamp(_event_text(row))
+            ]
+            first = (
+                substantive_users[0]
+                if substantive_users
+                else next(
+                    (row for row in user_rows if len(_event_text(row)) >= 20 and not _event_text(row).startswith("/")),
+                    user_rows[0],
+                )
             )
             candidate.goal = _event_text(first)
             candidate.title = candidate.goal[:80]
         if assistant_rows:
-            candidate.outcome = _event_text(assistant_rows[-1])
+            substantive_outcomes = [row for row in assistant_rows if len(_event_text(row)) >= 20]
+            best_outcome = (
+                max(substantive_outcomes, key=_outcome_score)
+                if substantive_outcomes
+                else assistant_rows[-1]
+            )
+            candidate.outcome = _event_text(best_outcome)
         if not candidate.goal:
             candidate.excluded = "no user goal"
         elif not candidate.outcome:
             candidate.excluded = "no outcome"
-        elif is_plumbing(candidate.goal) or is_plumbing(candidate.outcome):
+        elif is_plumbing(candidate.goal) or (len(candidate.outcome) <= 120 and is_plumbing(candidate.outcome)):
             candidate.excluded = "plumbing"
         out.append(candidate)
     return out

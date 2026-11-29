@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
 from canon.events import (
@@ -37,8 +37,63 @@ MIN_GOAL_CHARS = 20
 MIN_OUTCOME_CHARS = 20
 MIN_TURNS = 3
 MAX_TURNS = 6
+SHORTLIST_MAX_TURNS = 20
 
 TEXT_KEYS = ("text", "title", "summary", "body", "message")
+
+_MACHINE_WRAPPER_PREFIXES = (
+    "[important:",
+    "[recent summary",
+    "pulse follow-up ",
+    "pulse check ",
+    "<environment_context",
+    "<user_instructions",
+    "context:",
+)
+
+_RUBBER_STAMP_LEAD = (
+    r"(?:(?:ok(?:ay)?|alright|cool|nice|great|awesome|sounds good(?: to me)?|"
+    r"looks good(?: to me)?|got it|perfect|thanks(?: so much| again)?|thank you(?: so much)?|yes|yeah|yep|sure)"
+    r"[\s,!.\u2014-]*)*"
+)
+_RUBBER_STAMP_CORE = (
+    r"(?:please\s+)?(?:"
+    r"(?:go\s+ahead(?:\s+and)?\s+)?(?:proceed|continue)|"
+    r"go\s+ahead(?:\s+and\s+(?:commit|merge|push|run|do\s+it|proceed|continue)(?:\s*,?\s*(?:commit|merge|push|etc\.?))*)"
+    r"(?:\s+before\s+we\s+proceed)?|"
+    r"(?:do|ship)\s+it|"
+    r"(?:so[,\s]+)?what'?s\s+next\??|"
+    r"yes[,\s]+(?:restore\s+them|two\s+commits|do\s+that|go\s+ahead)"
+    r")"
+)
+_RUBBER_STAMP_RE = re.compile(
+    rf"^{_RUBBER_STAMP_LEAD}{_RUBBER_STAMP_CORE}(?:\s+before\s+we\s+proceed)?[\s.!?]*$",
+    re.IGNORECASE,
+)
+_RUBBER_STAMP_ONLY_THANKS = re.compile(
+    r"^(?:ok(?:ay)?|alright|great|cool|nice|awesome|sounds\s+good|looks\s+good|thanks|thank\s+you)"
+    r"(?:[\s,!]+(?:ok(?:ay)?|great|thanks|thank\s+you|so\s+much|to\s+me))*[\s.!]*$",
+    re.IGNORECASE,
+)
+_STEP_NARRATION_RE = re.compile(
+    r"^(?:now\s+(?:the|writing|checking|running|building|testing|wiring|moving|switching|updating)\b|"
+    r"starting\s+on\s+|next\s*,?\s+(?:i'?ll|let'?s|we)\b|let\s+me\s+(?:check|inspect|look|run)\b)",
+    re.IGNORECASE,
+)
+_SALIENCE_PROBLEM = re.compile(
+    r"\b(?:error|fail(?:ed|s|ing|ure)?|broke(?:n)?|bug|stall(?:ed|s)?|slow|blocked|"
+    r"mismatch|refused|leak|wrong|missing|why|strange|weird|doesn't|isn't|cannot|can't)\b",
+    re.IGNORECASE,
+)
+_SALIENCE_DISCOVERY = re.compile(
+    r"\b(?:turned\s+out|root\s+cause|found|actually|instead|because|wait|hold\s+on|hang\s+on|"
+    r"but|yet|however|suspect|replaced|superseded)\b",
+    re.IGNORECASE,
+)
+_SALIENCE_RESULT = re.compile(
+    r"\b(?:fixed|passed|passes|green|verified|all\s+\d+|re-ran|shipped|merged|resolved|complete(?:d)?)\b",
+    re.IGNORECASE,
+)
 
 #: Round 9 / R8-F2: a brief is told from what people said and what the board recorded.
 #: A tool call or a tool result is machinery, not story, and putting it in a brief put raw
@@ -293,11 +348,71 @@ def looks_like_tool_payload(text: str) -> bool:
     return False
 
 
+def is_machine_wrapper(text: str) -> bool:
+    """True for synthetic system/cron/pulse/summary prompts injected as user messages."""
+    clean = " ".join(str(text or "").split()).lower()
+    if not clean:
+        return False
+    return clean.startswith(_MACHINE_WRAPPER_PREFIXES)
+
+
+def is_procedural_rubber_stamp(text: str) -> bool:
+    """True for brief go-ahead or next-step prompts without story substance."""
+    clean = _normalize_comment(text)
+    if not clean or len(clean) > 140:
+        return False
+    if _SALIENCE_PROBLEM.search(clean) or _SALIENCE_DISCOVERY.search(clean):
+        return False
+    return bool(_RUBBER_STAMP_RE.match(clean) or _RUBBER_STAMP_ONLY_THANKS.match(clean))
+
+
+def is_step_narration(text: str) -> bool:
+    """True for short transitional progress breadcrumbs with no concrete result or obstacle."""
+    clean = " ".join(str(text or "").split())
+    if not clean or len(clean) > 140:
+        return False
+    if any(ch.isdigit() for ch in clean):
+        return False
+    if _SALIENCE_PROBLEM.search(clean) or _SALIENCE_RESULT.search(clean):
+        return False
+    return bool(_STEP_NARRATION_RE.match(clean))
+
+
+def turn_salience(event: GatedEvent, text: str) -> float:
+    """Score how dramatically useful a gated turn is for anchoring a comic panel."""
+    clean = " ".join(str(text or "").split())
+    if not clean or is_machine_wrapper(clean):
+        return -100.0
+    score = 0.0
+    if _SALIENCE_PROBLEM.search(clean):
+        score += 3.0
+    if _SALIENCE_DISCOVERY.search(clean):
+        score += 2.5
+    if _SALIENCE_RESULT.search(clean):
+        score += 2.0
+    if any(ch.isdigit() for ch in clean):
+        score += 1.5
+    if "?" in clean or "!" in clean:
+        score += 1.0
+    if event.kind == KIND_MESSAGE_USER and len(clean) >= 24:
+        score += 1.0
+    if is_step_narration(clean):
+        score -= 4.0
+    if is_procedural_rubber_stamp(clean):
+        score -= 8.0
+    actor = event.actor or event.profile or ""
+    if is_unmapped_label(actor):
+        score -= 10.0
+    return score
+
+
 def is_story_event(event: GatedEvent) -> bool:
     """May this event's text be used in a brief?"""
     if event.kind in MACHINERY_KINDS or event.kind not in STORY_KINDS:
         return False
     text = event_text(event)
+    if is_machine_wrapper(text):
+        return False
     if event.kind == KIND_TASK_COMMENT and is_non_factual_chatter(text):
         return False
     return not looks_like_tool_payload(text)
@@ -341,6 +456,7 @@ class ThreadBrief:
     post_completion_event_ids: tuple[str, ...] = ()
     dropped: tuple[str, ...] = ()
     reasons: tuple[str, ...] = ()
+    shortlist: tuple[BriefTurn, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -421,13 +537,59 @@ def _spread(candidates: list[tuple[GatedEvent, str]], limit: int) -> list[tuple[
     return [distinct[i] for i in picked]
 
 
+def _pick_salient_buckets(
+    pool: Sequence[tuple[GatedEvent, str]],
+    limit: int,
+    *,
+    seen_text: set[str],
+    seen_actor: set[str],
+) -> list[tuple[GatedEvent, str]]:
+    """Sample highest-salience turns evenly across chronological buckets."""
+    if limit <= 0 or not pool:
+        return []
+    available = [pair for pair in pool if pair[1].lower() not in seen_text]
+    if not available:
+        return []
+    if len(available) <= limit:
+        return available
+
+    picked: list[tuple[GatedEvent, str]] = []
+    local_seen = set(seen_text)
+    local_actors = set(seen_actor)
+    n = len(available)
+    for bucket_idx in range(limit):
+        start = (bucket_idx * n) // limit
+        end = max(start + 1, ((bucket_idx + 1) * n) // limit)
+        window = [pair for pair in available[start:end] if pair[1].lower() not in local_seen]
+        if not window:
+            window = [pair for pair in available if pair[1].lower() not in local_seen]
+        if not window:
+            break
+
+        def rank_key(pair: tuple[GatedEvent, str]) -> tuple[float, int, float]:
+            ev, txt = pair
+            actor = ev.actor or ev.profile or ""
+            new_actor_bonus = 1 if (actor and not is_unmapped_label(actor) and actor not in local_actors) else 0
+            return (turn_salience(ev, txt) + 0.5 * new_actor_bonus, new_actor_bonus, -ev.ts)
+
+        best = max(window, key=rank_key)
+        picked.append(best)
+        local_seen.add(best[1].lower())
+        actor = best[0].actor or best[0].profile or ""
+        if actor and not is_unmapped_label(actor):
+            local_actors.add(actor)
+    return picked
+
+
 def _key_turns(
     events: Sequence[GatedEvent],
     *,
     limit: int = MAX_TURNS,
     required_ids: Iterable[str] = (),
+    goal_event_id: str = "",
+    outcome_event_id: str = "",
 ) -> tuple[BriefTurn, ...]:
-    """Text-bearing events, distinct, spread across the thread, best first."""
+    """Text-bearing events, distinct, salience-curated across the full thread."""
     candidates = [
         (event, text)
         for event in events
@@ -437,87 +599,81 @@ def _key_turns(
     ]
     if not candidates:
         return ()
+
+    ordered = sorted(candidates, key=lambda pair: (pair[0].ts, pair[0].id))
+    by_id = {event.id: (event, text) for event, text in ordered}
     required = {eid for eid in required_ids if eid}
-    if limit > MAX_TURNS:
-        # A chapter covers the whole thread, beginning to end, not its first exchanges.
-        ordered = sorted(candidates, key=lambda pair: pair[0].ts)
-        if not required:
-            chosen_long = _spread(ordered, limit)
-        else:
-            seen_long: set[str] = set()
-            pinned: list[tuple[GatedEvent, str]] = []
-            for event, text in ordered:
-                if event.id not in required:
-                    continue
-                lower = text.lower()
-                if lower in seen_long:
-                    continue
-                seen_long.add(lower)
-                pinned.append((event, text))
-            rest: list[tuple[GatedEvent, str]] = []
-            for event, text in ordered:
-                if event.id in required:
-                    continue
-                lower = text.lower()
-                if lower in seen_long:
-                    continue
-                seen_long.add(lower)
-                rest.append((event, text))
-            if len(pinned) >= limit:
-                chosen_long = pinned[-limit:]
-            else:
-                chosen_long = sorted(
-                    pinned + _spread(rest, limit - len(pinned)),
-                    key=lambda pair: pair[0].ts,
-                )
-        return tuple(
-            BriefTurn(event_id=event.id, actor=event.actor or event.profile or "", text=text)
-            for event, text in chosen_long
-        )
 
     chosen: list[tuple[GatedEvent, str]] = []
     seen_text: set[str] = set()
     seen_actor: set[str] = set()
 
-    # Keep all post-completion material reports visible so later comments cannot crowd them out.
+    def add_pair(pair: tuple[GatedEvent, str]) -> bool:
+        ev, txt = pair
+        key = txt.lower()
+        if key in seen_text:
+            return False
+        chosen.append(pair)
+        seen_text.add(key)
+        actor = ev.actor or ev.profile or ""
+        if actor and not is_unmapped_label(actor):
+            seen_actor.add(actor)
+        return True
+
+    # 1. Keep post-completion material reports visible so later comments cannot crowd them out.
     if required:
         req_pairs: list[tuple[GatedEvent, str]] = []
         req_seen: set[str] = set()
-        for event, text in candidates:
+        for event, text in ordered:
             if event.id in required and text.lower() not in req_seen:
                 req_seen.add(text.lower())
                 req_pairs.append((event, text))
-        for event, text in req_pairs[-limit:]:
-            chosen.append((event, text))
-            seen_text.add(text.lower())
-            actor = event.actor or event.profile or ""
-            if actor and not is_unmapped_label(actor):
-                seen_actor.add(actor)
+        for pair in req_pairs[-limit:]:
+            add_pair(pair)
 
-    # Prefer unseen mapped actors and unseen text; do not boost unmapped bystanders ahead of mapped turns.
+    # 2. Pin goal and outcome bookends so short strips span the full story.
+    for anchor_id in (goal_event_id, outcome_event_id):
+        if len(chosen) >= limit:
+            break
+        if anchor_id and anchor_id in by_id:
+            add_pair(by_id[anchor_id])
+
+    # 3. Fill remaining slots from substantive mapped-actor turns across chronological buckets.
     if len(chosen) < limit:
-        for event, text in candidates:
-            actor = event.actor or event.profile or ""
-            if text.lower() in seen_text:
-                continue
-            if is_unmapped_label(actor):
-                continue
-            if actor and actor in seen_actor and len(chosen) < limit - 1:
-                continue
-            chosen.append((event, text))
-            seen_text.add(text.lower())
-            seen_actor.add(actor)
+        mapped_substantive = [
+            (ev, txt)
+            for ev, txt in ordered
+            if not is_unmapped_label(ev.actor or ev.profile or "")
+            and not is_procedural_rubber_stamp(txt)
+        ]
+        for pair in _pick_salient_buckets(
+            mapped_substantive,
+            limit - len(chosen),
+            seen_text=seen_text,
+            seen_actor=seen_actor,
+        ):
+            add_pair(pair)
+
+    # 4. Fallback: unmapped substantive turns, then procedural rubber-stamps if a tiny thread needs them.
+    if len(chosen) < limit:
+        other_substantive = [
+            (ev, txt) for ev, txt in ordered if not is_procedural_rubber_stamp(txt)
+        ]
+        for pair in _pick_salient_buckets(
+            other_substantive,
+            limit - len(chosen),
+            seen_text=seen_text,
+            seen_actor=seen_actor,
+        ):
+            add_pair(pair)
+
+    if len(chosen) < limit:
+        for ev, txt in ordered:
             if len(chosen) >= limit:
                 break
-    if len(chosen) < limit:
-        for event, text in candidates:
-            if text.lower() in seen_text:
-                continue
-            chosen.append((event, text))
-            seen_text.add(text.lower())
-            if len(chosen) >= limit:
-                break
-    chosen.sort(key=lambda pair: pair[0].ts)
+            add_pair((ev, txt))
+
+    chosen.sort(key=lambda pair: (pair[0].ts, pair[0].id))
     return tuple(
         BriefTurn(event_id=event.id, actor=event.actor or event.profile or "", text=text)
         for event, text in chosen
@@ -563,6 +719,7 @@ def entail_brief(
         brief.outcome = ""
         brief.outcome_event_id = ""
     brief.turns = tuple(turn for turn in brief.turns if check(turn.text, f"turn {turn.event_id}"))
+    brief.shortlist = tuple(turn for turn in brief.shortlist if check(turn.text, f"shortlist {turn.event_id}"))
     brief.dropped = tuple(dropped)
     brief.reasons = tuple(reasons)
     return brief
@@ -587,16 +744,17 @@ def build_brief(
     post_completion_event_ids: tuple[str, ...] = ()
     turn_rows: Sequence[GatedEvent] = rows
     if kind == "session":
+        user_candidates = [
+            row
+            for row in rows
+            if row.kind == KIND_MESSAGE_USER
+            and is_story_event(row)
+            and len(event_text(row)) >= MIN_GOAL_CHARS
+            and not event_text(row).startswith("/")
+        ]
         user_row = next(
-            (
-                row
-                for row in rows
-                if row.kind == KIND_MESSAGE_USER
-                and is_story_event(row)
-                and len(event_text(row)) >= MIN_GOAL_CHARS
-                and not event_text(row).startswith("/")
-            ),
-            None,
+            (row for row in user_candidates if not is_procedural_rubber_stamp(event_text(row))),
+            user_candidates[0] if user_candidates else None,
         )
         if user_row is not None:
             goal = event_text(user_row)
@@ -683,7 +841,20 @@ def build_brief(
             outcome = event_text(finished_row)
             outcome_event_id = finished_row.id
 
-    turns = _key_turns(turn_rows, limit=max_turns, required_ids=post_completion_event_ids)
+    turns = _key_turns(
+        turn_rows,
+        limit=max_turns,
+        required_ids=post_completion_event_ids,
+        goal_event_id=goal_event_id,
+        outcome_event_id=outcome_event_id,
+    )
+    shortlist = _key_turns(
+        turn_rows,
+        limit=max(max_turns, SHORTLIST_MAX_TURNS),
+        required_ids=post_completion_event_ids,
+        goal_event_id=goal_event_id,
+        outcome_event_id=outcome_event_id,
+    )
 
     brief = ThreadBrief(
         thread_key=thread_key,
@@ -694,6 +865,7 @@ def build_brief(
         goal_event_id=goal_event_id,
         outcome_event_id=outcome_event_id,
         post_completion_event_ids=post_completion_event_ids,
+        shortlist=shortlist,
     )
     if gate is None:
         return brief

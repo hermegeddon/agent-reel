@@ -21,7 +21,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from canon.beats import Beat
 from canon.events import make_event_id
 from canon.gate import GatedEvent
-from canon.threads import Thread, beats_by_thread, causal_check, thread_index
+from canon.threads import Thread, beats_by_thread, causal_check
 
 ARC_ROLES = ("setup", "hidden_problem", "diagnosis", "climax", "aftermath", "win")
 ARC_TYPES = ("struggle-to-resolution", "pivot", "rivalry", "mystery", "training-montage")
@@ -446,7 +446,9 @@ def build_brief_arc(
         roles_list = []
     elif count >= len(ARC_ROLES):
         roles_list = list(ARC_ROLES)
-    elif count >= 4:
+    elif count == 5:
+        roles_list = ["setup", "hidden_problem", "diagnosis", "climax", "win"]
+    elif count == 4:
         roles_list = ["setup", "hidden_problem", "climax", "win"]
     else:
         roles_list = ["setup", "hidden_problem", "climax"][-count:] if count < 3 else ["setup", "hidden_problem", "climax"]

@@ -25,7 +25,6 @@ import json
 import os
 import re
 import signal
-import sys
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -1098,6 +1097,49 @@ def run_pipeline(
             events_by_id=gated_by_id,
             window_start=window.since,
         )
+        threads_index = {thread.key: thread for thread in threads}
+        thread_by_event = thread_index(threads)
+        thread_events: dict[str, list[GatedEvent]] = {}
+        for event in gated:
+            for thread in threads:
+                if event.id in thread.event_ids:
+                    thread_events.setdefault(thread.id, []).append(event)
+                    break
+
+        if not arcs:
+            # Session-only windows (e.g. Claude Code / Codex / chat without kanban churn)
+            # derive arcs from deterministic thread briefs before deciding no_arc_in_window
+            # (0 LLM calls, preserving strict no_story metrics on empty windows).
+            brief_candidates, _ = select_stories(gated, limit=None)
+            seen_brief_threads: set[str] = set()
+            for candidate in brief_candidates:
+                thread = threads_index.get(candidate.key) or _thread_for_candidate(
+                    candidate, thread_by_event
+                )
+                if thread is None or thread.id in seen_brief_threads:
+                    continue
+                t_events = thread_events.get(thread.id, [])
+                brief = build_brief(
+                    thread.key,
+                    thread.kind,
+                    t_events,
+                    gate=None,
+                    max_turns=CHAPTER_MAX_TURNS if config.format == "chapter" else MAX_TURNS,
+                )
+                if not brief.ok:
+                    continue
+                brief_arc, _ = build_brief_arc(
+                    brief,
+                    {event.id: event for event in t_events},
+                    thread_kind=thread.kind,
+                    thread_label=thread.label,
+                )
+                if brief_arc is not None and len(brief_arc.roles) >= min(3, config.min_strip_panels):
+                    arcs.append(brief_arc)
+                    seen_brief_threads.add(thread.id)
+                    if len(arcs) >= 3:
+                        break
+
         result.threads = len(threads)
         result.arc_count = len(arcs)
         canon = build_canon(gated, beats, hero_names=(effective_hero,), window_start=window.since)
@@ -1253,18 +1295,7 @@ def run_pipeline(
                 if isinstance(row.get(field_name), str) and row[field_name]:
                     row[field_name], _ = gate.redact_text(row[field_name])
             result.stories.append(row)
-        threads_index = {thread.key: thread for thread in threads}
-        # Round 10: a selected session can be a child in a lineage, whose thread key is the
-        # lineage root, so lookup by key missed it ("no thread for this story" for 5 of 11
-        # r9 candidates). Resolve through the candidate's own events instead.
-        thread_by_event = thread_index(threads)
         grouped_beats = beats_by_thread(beats, threads)
-        thread_events: dict[str, list[GatedEvent]] = {}
-        for event in gated:
-            for thread in threads:
-                if event.id in thread.event_ids:
-                    thread_events.setdefault(thread.id, []).append(event)
-                    break
 
         episodes: list[dict[str, Any]] = []
         ir: EpisodeIR | None = None

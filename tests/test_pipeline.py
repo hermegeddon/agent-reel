@@ -215,14 +215,110 @@ def test_quarantine_is_reported_not_swallowed(hermes_env, tmp_path, monkeypatch)
 
 
 def test_production_default_refuses_a_three_panel_strip(hermes_env, tmp_path):
-    """D7: a strip is 4-6 panels. The synthetic home yields three-panel strips, so with
-    the production default nothing may export and each refusal names the panel count."""
+    """D7: a strip is 4-6 panels. With production min_strip_panels=4, any three-panel
+    candidate must be refused and name its kept panel count."""
+    from types import SimpleNamespace
+    from canon.events import (
+        KIND_MESSAGE_ASSISTANT,
+        KIND_MESSAGE_USER,
+        KIND_SESSION_STARTED,
+        build_event,
+    )
+
     assert PipelineConfig(data_dir=tmp_path).min_strip_panels == 4
-    result = _run(tmp_path, data_dir=tmp_path / "data", min_strip_panels=4)
-    metrics = json.loads((tmp_path / "data" / "metrics.json").read_text())
-    assert not result.episodes
-    reasons = [row["reason"] for row in metrics["skipped_stories"]]
-    assert any(reason.startswith("fewer than 4 panels (3 kept") for reason in reasons)
+
+    class ThreeTurnSource:
+        def info(self):
+            return SimpleNamespace(profiles=(SimpleNamespace(name="default"),))
+
+        def events(self, _window):
+            started = build_event(
+                source="session",
+                kind=KIND_SESSION_STARTED,
+                ts=100.0,
+                profile="default",
+                actor="default",
+                subject="chat",
+                payload={"session_id": "s-three"},
+                store="main",
+                table="sessions",
+                pk="s-three",
+            )
+            return [
+                started,
+                build_event(
+                    source="session",
+                    kind=KIND_MESSAGE_USER,
+                    ts=101.0,
+                    profile="default",
+                    actor="owner",
+                    subject="s-three",
+                    payload={"role": "user", "session_id": "s-three", "chars": 40},
+                    store="main",
+                    table="messages",
+                    pk="m1",
+                ),
+                build_event(
+                    source="session",
+                    kind=KIND_MESSAGE_ASSISTANT,
+                    ts=102.0,
+                    profile="default",
+                    actor="default",
+                    subject="s-three",
+                    payload={"role": "assistant", "session_id": "s-three", "chars": 45},
+                    store="main",
+                    table="messages",
+                    pk="m2",
+                ),
+                build_event(
+                    source="session",
+                    kind=KIND_MESSAGE_ASSISTANT,
+                    ts=103.0,
+                    profile="default",
+                    actor="default",
+                    subject="s-three",
+                    payload={"role": "assistant", "session_id": "s-three", "chars": 50},
+                    store="main",
+                    table="messages",
+                    pk="m3",
+                ),
+            ]
+
+        def current_memory_facts(self):
+            return {}
+
+        def fetch_content(self, ref):
+            return {
+                "m1": "Please debug why the webhook parser drops empty bodies.",
+                "m2": "Found a missing guard when the payload body is empty.",
+                "m3": "Added the empty-body guard; all 9 parser checks pass.",
+            }.get(ref.pk, "")
+
+        def close(self):
+            return None
+
+    data3 = tmp_path / "data3"
+    res3 = run_pipeline(
+        PipelineConfig(
+            data_dir=data3,
+            days=7,
+            use_model=False,
+            snapshot_root=tmp_path / "snapshots3",
+            state_dir=tmp_path / "state3",
+            writer=StubWriter(captions={"setup": "Sahil asks to debug the empty-body parser bug."}),
+        ),
+        source=ThreeTurnSource(),
+    )
+    metrics3 = json.loads((data3 / "metrics.json").read_text(encoding="utf-8"))
+    assert not res3.episodes
+    reasons3 = [row["reason"] for row in metrics3["skipped_stories"]]
+    assert any(reason.startswith("fewer than 4 panels (3 kept") for reason in reasons3), reasons3
+
+    result7 = _run(tmp_path, data_dir=tmp_path / "data7", min_strip_panels=7)
+    metrics7 = json.loads((tmp_path / "data7" / "metrics.json").read_text(encoding="utf-8"))
+    assert not result7.episodes
+    reasons7 = [row["reason"] for row in metrics7["skipped_stories"]]
+    assert any(reason.startswith("fewer than 7 panels (") for reason in reasons7), reasons7
 
 
 def test_a_four_panel_strip_keeps_the_story_spine():
