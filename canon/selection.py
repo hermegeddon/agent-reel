@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
 from canon.brief import _outcome_score, is_machine_wrapper, is_procedural_rubber_stamp
+from canon.threads import session_quest_groups
 from canon.events import (
     KIND_MESSAGE_ASSISTANT,
     KIND_MESSAGE_USER,
@@ -219,18 +220,16 @@ class StoryCandidate:
 
 
 def _session_candidates(events: Sequence[GatedEvent]) -> list[StoryCandidate]:
-    grouped: dict[str, list[GatedEvent]] = {}
-    for event in events:
-        if event.kind not in {KIND_MESSAGE_USER, KIND_MESSAGE_ASSISTANT}:
-            continue
-        payload = event.payload or {}
-        key = str(payload.get("session_id") or event.subject or "")
-        if not key:
-            continue
-        grouped.setdefault(key, []).append(event)
-
+    quest_groups = session_quest_groups(events)
     out: list[StoryCandidate] = []
-    for key, rows in grouped.items():
+    for key, group_rows in quest_groups.items():
+        rows = [
+            row
+            for row in group_rows
+            if row.kind in {KIND_MESSAGE_USER, KIND_MESSAGE_ASSISTANT}
+        ]
+        if not rows:
+            continue
         rows.sort(key=lambda event: event.ts)
         user_rows = [
             row

@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from canon.grounding import NUMBER_WORDS, figures_in
+from canon.llm import LLMError
 
 #: V8 (25/10/26): epic pictures, witty dialogue. Tone only; a voice never adds a fact.
 DEFAULT_VOICES: dict[str, str] = {
@@ -177,6 +178,8 @@ class Synopsis:
     refused: dict[str, str] = field(default_factory=dict)
     source: str = "none"  # model | none
     panel_anchors: dict[str, str] = field(default_factory=dict)
+    conflict_key: str = ""
+    concept_mappings: list[dict[str, str]] = field(default_factory=list)
 
     def text(self) -> str:
         return " ".join(self.fields.get(name, "") for name in STORY_FIELDS if self.fields.get(name))
@@ -189,6 +192,10 @@ class Synopsis:
         }
         if self.panel_anchors:
             payload["panel_anchors"] = dict(self.panel_anchors)
+        if self.conflict_key:
+            payload["conflict_key"] = self.conflict_key
+        if self.concept_mappings:
+            payload["concept_mappings"] = [dict(item) for item in self.concept_mappings]
         return payload
 
 
@@ -251,6 +258,43 @@ def _validate_panel_anchors(
     return chosen
 
 
+def _validate_concept_mappings(raw: Any, evidence: str) -> list[dict[str, str]]:
+    """Validate 0-4 grounded concept mappings derived from the thread's own terms."""
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    from canon.director import no_text
+
+    ev_low = (evidence or "").lower()
+    valid: list[dict[str, str]] = []
+    seen_sources: set[str] = set()
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        source = " ".join(str(item.get("source") or "").split())[:40].strip()
+        plain = " ".join(str(item.get("plain") or "").split())[:60].strip()
+        metaphor = " ".join(str(item.get("metaphor") or "").split())[:80].strip()
+        visual = no_text(" ".join(str(item.get("visual") or "").split()))[:120].strip()
+        if len(source) < 2 or len(plain) < 2 or source.lower() in seen_sources:
+            continue
+        source_tokens = [tok for tok in re.findall(r"[a-z0-9]+", source.lower()) if len(tok) >= 2]
+        if not source_tokens or not any(tok in ev_low for tok in source_tokens):
+            continue
+        if jargon_problem(plain):
+            continue
+        if metaphor and jargon_problem(metaphor):
+            metaphor = ""
+        seen_sources.add(source.lower())
+        entry: dict[str, str] = {"source": source, "plain": plain}
+        if metaphor:
+            entry["metaphor"] = metaphor
+        if visual:
+            entry["visual"] = visual
+        valid.append(entry)
+        if len(valid) >= 4:
+            break
+    return valid
+
+
 def write_synopsis(
     complete_json: Any,
     *,
@@ -261,6 +305,8 @@ def write_synopsis(
     layer: str = NARRATION_LAYER,
     shortlist: Sequence[Mapping[str, Any]] = (),
     target_roles: Sequence[str] = (),
+    conflict_choices: Sequence[Mapping[str, str]] = (),
+    enable_concepts: bool = False,
 ) -> Synopsis:
     """A plain-English telling of the episode; every sentence checked against the facts.
 
@@ -287,6 +333,19 @@ def write_synopsis(
         payload["shortlist"] = [dict(item) for item in shortlist]
         payload["target_roles"] = list(target_roles)
         schema_hint["panel_anchors"] = {role: "event_id" for role in target_roles}
+    if conflict_choices:
+        prompt += " Also pick the best matching conflict_key from conflict_choices."
+        payload["conflict_choices"] = [dict(item) for item in conflict_choices]
+        schema_hint["conflict_key"] = "string"
+    if enable_concepts:
+        prompt += (
+            " Also return 2-4 concept_mappings: list of {\"source\": \"technical term in facts\", "
+            "\"plain\": \"plain-English equivalent\", \"metaphor\": \"light figurative echo\", "
+            "\"visual\": \"wordless physical motif or prop\"}."
+        )
+        schema_hint["concept_mappings"] = [
+            {"source": "string", "plain": "string", "metaphor": "string", "visual": "string"}
+        ]
     try:
         answer = complete_json(
             prompt=prompt,
@@ -294,14 +353,24 @@ def write_synopsis(
             schema_hint=schema_hint,
             stage="story.synopsis",
         )
-    except Exception:  # noqa: BLE001 - no synopsis means the old per-panel path
+    except LLMError:  # no synopsis means the old per-panel path
         return synopsis
     synopsis.source = "model"
     _accept(synopsis, answer, SYNOPSIS_FIELDS, evidence, gate, layer)
-    if shortlist and target_roles and isinstance(answer, Mapping):
-        synopsis.panel_anchors = _validate_panel_anchors(
-            answer.get("panel_anchors"), shortlist, target_roles
-        )
+    if isinstance(answer, Mapping):
+        if shortlist and target_roles:
+            synopsis.panel_anchors = _validate_panel_anchors(
+                answer.get("panel_anchors"), shortlist, target_roles
+            )
+        if conflict_choices:
+            valid_keys = {str(item.get("key") or "") for item in conflict_choices if isinstance(item, Mapping)}
+            picked_key = str(answer.get("conflict_key") or "").strip()
+            if picked_key and picked_key in valid_keys:
+                synopsis.conflict_key = picked_key
+        if enable_concepts:
+            synopsis.concept_mappings = _validate_concept_mappings(
+                answer.get("concept_mappings"), evidence
+            )
     if synopsis.refused:
         # One repair pass: the writer sees why each refused sentence failed.
         retry = dict(synopsis.refused)
@@ -315,7 +384,7 @@ def write_synopsis(
                 schema_hint={name: "string" for name in retry},
                 stage="story.synopsis.repair",
             )
-        except Exception:  # noqa: BLE001
+        except LLMError:
             return synopsis
         for name in retry:
             synopsis.refused.pop(name, None)

@@ -403,6 +403,29 @@ def episode_trace(
         if event_id not in pool and str(evidence_map.get(event_id, "")).strip()
     }
     sources = [exact(f"fact[{index}]", str(text)) for index, text in enumerate(fact_sources or ())]
+    raw_concepts = list(getattr(ir, "concept_mappings", ()) or ())
+    concept_entries = [
+        {
+            str(k): exact(f"concept[{idx}].{k}", str(v))
+            for k, v in item.items()
+            if isinstance(v, str) and v
+        }
+        for idx, item in enumerate(raw_concepts)
+        if isinstance(item, Mapping)
+    ]
+    pool_archive: dict[str, Any] = {
+        "sha256": pool_digest(pool),
+        "order": list(pool),
+        "events": archived,
+        "cited_outside_pool": outside,
+        "regated_ids": regated,
+        "caption_pool_ids": list(getattr(ir, "caption_pool_ids", ()) or ()),
+        "cast_stop": list(getattr(ir, "caption_cast_stop", ()) or ()),
+        "fact_source_texts": sources,
+        "how_to_replay": "python -m eval.trace_replay <trace.json>",
+    }
+    if concept_entries:
+        pool_archive["concept_mappings"] = concept_entries
     return {
         "episode_id": ir.episode_id,
         "arc": arc.as_dict(),
@@ -426,17 +449,7 @@ def episode_trace(
             }
             for panel in (planned_ir or ir).panels
         ],
-        "evidence_pool": {
-            "sha256": pool_digest(pool),
-            "order": list(pool),
-            "events": archived,
-            "cited_outside_pool": outside,
-            "regated_ids": regated,
-            "caption_pool_ids": list(getattr(ir, "caption_pool_ids", ()) or ()),
-            "cast_stop": list(getattr(ir, "caption_cast_stop", ()) or ()),
-            "fact_source_texts": sources,
-            "how_to_replay": "python -m eval.trace_replay <trace.json>",
-        },
+        "evidence_pool": pool_archive,
         "facts": list(facts),
         "evidence": {
             # A cut can leave a fragment the evidence writer reads as a secret, so the
@@ -1382,7 +1395,7 @@ def run_pipeline(
         skipped: list[dict[str, str]] = []
         used_anchors: set[str] = set()
         used_arcs: set[str] = set()
-        from canon.ideas import draw as draw_frame
+        from canon.ideas import draw as draw_frame, draw_for_story, shortlist_conflicts
 
         series_path = series_file_for(config.data_dir, cast_cfg.series_id if cast_cfg is not None else "")
         series = load_series(series_path)
@@ -1595,32 +1608,43 @@ def run_pipeline(
             episode_number = max(config.number + index - 1, min_free)
             frame = draw_frame(effective_hero, chapter_number, avoid=series.avoid())
 
-            def _plan(episode_writer: Any, layer: str = "caption") -> EpisodeIR:
-                return plan_episode(
-                    arc,
-                    episode_beats,
-                    canon,
-                    format=config.format,
-                    season=config.season,
-                    number=episode_number,
-                    writer=episode_writer,
-                    hero=effective_hero,
-                    grounder=grounder,
-                    evidence=evidence_map,
-                    brief=brief,
-                    structured_captions=structured_captions,
-                    actors_by_event=actors_by_event,
-                    cast_map=cast_map,
-                    thread_evidence=thread_evidence_text,
-                    owner_texts=owner_texts,
-                    outcome_caption=outcome_caption,
-                    facts=thread_facts,
-                    facts_evidence=thread_facts_text,
-                    title=title,
-                    frame=frame,
-                    caption_layer=layer,
-                    quotes_by_event=quotes_by_event or None,
+            def _plan(
+                episode_writer: Any,
+                layer: str = "caption",
+                concept_mappings: Sequence[Mapping[str, str]] = (),
+            ) -> EpisodeIR:
+                grounder.concept_mappings = tuple(
+                    dict(m) for m in concept_mappings if isinstance(m, Mapping)
                 )
+                try:
+                    return plan_episode(
+                        arc,
+                        episode_beats,
+                        canon,
+                        format=config.format,
+                        season=config.season,
+                        number=episode_number,
+                        writer=episode_writer,
+                        hero=effective_hero,
+                        grounder=grounder,
+                        evidence=evidence_map,
+                        brief=brief,
+                        structured_captions=structured_captions,
+                        actors_by_event=actors_by_event,
+                        cast_map=cast_map,
+                        thread_evidence=thread_evidence_text,
+                        owner_texts=owner_texts,
+                        outcome_caption=outcome_caption,
+                        facts=thread_facts,
+                        facts_evidence=thread_facts_text,
+                        title=title,
+                        frame=frame,
+                        caption_layer=layer,
+                        quotes_by_event=quotes_by_event or None,
+                        concept_mappings=concept_mappings,
+                    )
+                finally:
+                    grounder.concept_mappings = ()
 
             # V6-V8: story mode - a plain-English synopsis first, the script written from
             # it in character voices, then an editor read and at most one rewrite pass.
@@ -1649,6 +1673,9 @@ def run_pipeline(
                                 for turn in mapped_shortlist
                             ]
                             target_roles = [role for role in ARC_ROLES if role in arc.roles]
+                    conflict_choices = shortlist_conflicts(
+                        effective_hero, chapter_number, avoid=series.avoid()
+                    )
                     synopsis = write_synopsis(
                         writer_cached.complete_json,
                         title=title,
@@ -1657,6 +1684,8 @@ def run_pipeline(
                         gate=grounder,
                         shortlist=shortlist_payload,
                         target_roles=target_roles,
+                        conflict_choices=conflict_choices,
+                        enable_concepts=True,
                     )
                     reanchored = _reanchor_brief_turns(
                         brief, synopsis.panel_anchors, target_roles
@@ -1694,6 +1723,14 @@ def run_pipeline(
                                     brief, story_event_map, display=cast_map, hero=effective_hero
                                 )
                                 thread_facts_text = facts_text(thread_facts)
+                    if synopsis.conflict_key or arc.type:
+                        frame = draw_for_story(
+                            effective_hero,
+                            chapter_number,
+                            conflict_key=synopsis.conflict_key,
+                            arc_type=arc.type,
+                            avoid=series.avoid(),
+                        )
                     if synopsis.fields.get("title"):
                         # V6: a story title from the checked synopsis beats "A session".
                         title, title_source = alias_book.resolve(synopsis.fields["title"]), "synopsis"
@@ -1730,6 +1767,8 @@ def run_pipeline(
                         "synopsis": synopsis.text(),
                         "synopsis_fields": dict(synopsis.fields),
                         "hook": synopsis.fields.get("hook", ""),
+                        "frame_conflict": str((frame.get("conflict") or {}).get("label") or ""),
+                        "concept_mappings": list(synopsis.concept_mappings),
                         "jobs": jobs_for(arc.type, hero=effective_hero, agent=primary_agent),
                         "notes": {},
                     }
@@ -1737,7 +1776,9 @@ def run_pipeline(
                     # Story captions may interpret (stakes, feeling) but add no event, name
                     # or number; `--strict-captions` keeps them literal.
                     narration = "caption" if config.strict_captions else "story"
-                    episode_ir = _plan(first_writer, narration)
+                    episode_ir = _plan(
+                        first_writer, narration, concept_mappings=synopsis.concept_mappings
+                    )
                     review = edit_script(writer_cached.complete_json,
                                          [p.as_dict() for p in episode_ir.panels], synopsis=synopsis.text(), tone=tone.label,
                                          cast=cast_names)
@@ -1751,7 +1792,9 @@ def run_pipeline(
                     if notes:
                         second_writer = LLMDialogueWriter(writer_cached, cast, story=dict(story_ctx, notes=notes))
                         try:
-                            second = _plan(second_writer, narration)
+                            second = _plan(
+                                second_writer, narration, concept_mappings=synopsis.concept_mappings
+                            )
                         except EpisodeRefused:
                             second = None
                         if second is not None:

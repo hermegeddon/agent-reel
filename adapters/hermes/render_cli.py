@@ -626,7 +626,7 @@ def render_command(args: argparse.Namespace, *, ctx: Any, default_dir: Callable[
     import time as _time
 
     from adapters.hermes.images import host_generator
-    from adapters.hermes.vision import VisionError, host_vision
+    from adapters.hermes.vision import host_vision
     from canon.assets import clear_to_render
     from canon.export import export_episode
     from canon.letterer import LetterStyle
@@ -741,10 +741,19 @@ def render_command(args: argparse.Namespace, *, ctx: Any, default_dir: Callable[
 
             complete_json = PluginLLMClient(llm).complete_json
         tone_hint = ""
+        motifs: list[str] = []
+        for item in (ir.get("concept_mappings") or []):
+            if isinstance(item, Mapping) and str(item.get("visual") or "").strip():
+                motifs.append(str(item["visual"]).strip())
         story_path = plan_dir / f"episode-{args.episode}-story.json"
         if story_path.is_file():
             try:
-                tone_hint = str((json.loads(story_path.read_text(encoding="utf-8")).get("tone") or {}).get("director", ""))
+                story_data = json.loads(story_path.read_text(encoding="utf-8"))
+                tone_hint = str((story_data.get("tone") or {}).get("director", ""))
+                if not motifs:
+                    for item in ((story_data.get("synopsis") or {}).get("concept_mappings") or []):
+                        if isinstance(item, Mapping) and str(item.get("visual") or "").strip():
+                            motifs.append(str(item["visual"]).strip())
             except (OSError, json.JSONDecodeError):
                 tone_hint = ""
         treatment = direct(
@@ -756,6 +765,7 @@ def render_command(args: argparse.Namespace, *, ctx: Any, default_dir: Callable[
             arc_type=str(ir.get("arc_type") or ""),
             world=style.world,
             shot_plan=shot_plan,
+            motifs=motifs,
         )
         if getattr(args, "no_fillers", False) and treatment.fillers:
             # 26/10/26: a four-panel example should be four panels, not four plus fillers.

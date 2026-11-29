@@ -782,10 +782,16 @@ class ClaimGate:
     def _judge(self, prompt: str, payload: dict[str, Any], report: ClaimReport) -> ClaimVerdict:
         """Ask the model one entailment question. Fails closed when it cannot answer."""
         assert self.llm is not None
+        req_payload = dict(payload)
+        if self.concept_mappings:
+            req_payload["concept_mappings"] = [
+                {"source": str(m.get("source") or ""), "plain": str(m.get("plain") or "")}
+                for m in self.concept_mappings
+            ]
         try:
             response = self.llm.complete_json(
                 prompt=prompt,
-                payload=payload,
+                payload=req_payload,
                 schema_hint={"supported": "bool", "unbacked": ["string"]},
                 stage="grounding",
             )
@@ -866,6 +872,9 @@ class ClaimGate:
             return []
         blocks = attribution_blocks(evidence_text)
         cast_lower = {n.lower() for n in self.cast} | {n.lower() for n in named}
+        line_tags = (
+            concept_group_tags(line, mappings=self.concept_mappings) if self.meaning else set()
+        )
         unbound: list[str] = []
         for name in named:
             pattern = re.compile(rf"\b{re.escape(name)}\b", re.IGNORECASE)
@@ -876,6 +885,15 @@ class ClaimGate:
                 if self._agent_of(block, name.lower(), content, cast_lower):
                     bound = True
                     break
+                if self.meaning and line_tags:
+                    block_cast = {
+                        tok.lower() for tok in _TOKEN_RE.findall(block) if tok.lower() in cast_lower
+                    }
+                    if block_cast <= {name.lower()} and (
+                        line_tags & concept_group_tags(block, mappings=self.concept_mappings)
+                    ):
+                        bound = True
+                        break
             if not bound:
                 unbound.append(name)
         return unbound

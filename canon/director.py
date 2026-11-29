@@ -827,6 +827,7 @@ def direct(
     arc_type: str = "",
     world: str = "",
     shot_plan: str | Sequence[str] | Mapping[str, str] | None = None,
+    motifs: Sequence[str] = (),
 ) -> Treatment:
     """A visual treatment for the episode: model when available, rules otherwise.
 
@@ -858,6 +859,7 @@ def direct(
          "cast": list(p.get("cast", []))}
         for p in ir.get("panels", []) or []
     ]
+    clean_motifs = [cleaned for x in motifs if (cleaned := no_text(str(x)).strip())][:4]
     prompt = DIRECTOR_PROMPT + ARC_DIRECTION.get(arc_type, "") + (
         f" The art style's own world is: {world}. Stay inside it." if world else ""
     )
@@ -869,6 +871,12 @@ def direct(
         "frame": frame_brief,
         **({"story_shape": arc_type} if arc_type else {}),
     }
+    if clean_motifs:
+        prompt += (
+            " Weave the wordless visual_motifs naturally into the physical settings and props "
+            "without adding any readable text or screens."
+        )
+        payload["visual_motifs"] = clean_motifs
     if resolved_shots:
         prompt += " Follow shot_plan exactly for every panel id listed there."
         payload["shot_plan"] = resolved_shots

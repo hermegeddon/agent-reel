@@ -19,10 +19,12 @@ thread's lifecycle forward (kanban) or follows the session lineage.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
 from canon.beats import Beat
+from canon.brief import is_machine_wrapper, is_procedural_rubber_stamp
 from canon.events import (
     KIND_CRON_FINISHED,
     KIND_CRON_STARTED,
@@ -72,6 +74,37 @@ LIFECYCLE_RANK: dict[str, int] = {
     "review_requested": 5,
     "completed": 6,
 }
+
+IDLE_SPLIT_SECONDS = 6 * 3600.0
+MAX_QUEST_SPAN_SECONDS = 14 * 86400.0
+DEFAULT_GIT_BRANCHES = frozenset(
+    {"main", "master", "develop", "dev", "trunk", "head", "production", "staging"}
+)
+_BRANCH_TEXT_RE = re.compile(
+    r"\b(?:feat|feature|fix|bugfix|hotfix|claude|codex)/[a-z0-9._\-]{4,}\b",
+    re.IGNORECASE,
+)
+_KANBAN_ID_RE = re.compile(r"\bt_[0-9a-f]{6,}\b", re.IGNORECASE)
+_BEADS_HASH_RE = re.compile(
+    r"\b([a-z]{2,12}-(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{3,5})(?:\.\d+)?\b",
+    re.IGNORECASE,
+)
+_BEADS_SUBTASK_RE = re.compile(r"\b([a-z]{2,12}-[a-z0-9]{3,5})\.\d+\b", re.IGNORECASE)
+_BEADS_CMD_RE = re.compile(
+    r"(?:\bbd\s+(?:show|update|claim|close|comment|heartbeat|ready)\s+|"
+    r"\bbeads\s+(?:epic|issue|task)\s+)`?([a-z]{2,12}-[a-z0-9]{3,5})(?:\.\d+)?`?",
+    re.IGNORECASE,
+)
+_NON_BEADS_PREFIXES = frozenset(
+    {
+        "gpt", "claude", "gemini", "qwen", "llama", "deepseek", "mistral",
+        "utf", "iso", "sha", "md5", "http", "https", "ipv", "arm", "win", "wsl",
+    }
+)
+_SESSION_REF_RE = re.compile(
+    r"\b(?:local-[0-9a-f]{8,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
+    re.IGNORECASE,
+)
 
 
 class _UnionFind:
@@ -146,6 +179,209 @@ def _session_key(event: GatedEvent) -> str | None:
     return None
 
 
+def _valid_beads_token(token: str) -> str:
+    low = token.strip("`.,;:!?\"'()[]{}").lower()
+    prefix = low.split("-", 1)[0]
+    if not prefix or prefix in _NON_BEADS_PREFIXES:
+        return ""
+    return low
+
+
+def _event_quest_tokens(event: GatedEvent) -> tuple[set[str], set[str], set[str]]:
+    """Extract (feature_branches, issue_ids, session_refs) from one event."""
+    payload = event.payload or {}
+    branches: set[str] = set()
+    issues: set[str] = set()
+    refs: set[str] = set()
+
+    raw_branch = str(payload.get("git_branch") or payload.get("branch") or "").strip().lower()
+    if raw_branch and raw_branch not in DEFAULT_GIT_BRANCHES:
+        branches.add(raw_branch)
+
+    raw_issue = str(payload.get("issue_id") or payload.get("beads_id") or "").strip().lower()
+    if raw_issue:
+        issues.add(re.sub(r"\.\d+$", "", raw_issue))
+
+    text = str(payload.get("text") or "")
+    if text and not is_machine_wrapper(text):
+        for m in _BRANCH_TEXT_RE.finditer(text):
+            token = m.group(0).rstrip(".,;:!?)\"'`").lower()
+            if token and token not in DEFAULT_GIT_BRANCHES:
+                branches.add(token)
+        for m in _KANBAN_ID_RE.finditer(text):
+            issues.add(m.group(0).lower())
+        for m in _BEADS_HASH_RE.finditer(text):
+            clean = _valid_beads_token(m.group(1))
+            if clean:
+                issues.add(clean)
+        for m in _BEADS_SUBTASK_RE.finditer(text):
+            clean = _valid_beads_token(m.group(1))
+            if clean:
+                issues.add(clean)
+        for m in _BEADS_CMD_RE.finditer(text):
+            clean = _valid_beads_token(m.group(1))
+            if clean:
+                issues.add(clean)
+        for m in _SESSION_REF_RE.finditer(text):
+            refs.add(m.group(0).lower())
+    return branches, issues, refs
+
+
+def _split_idle_directory_session(
+    raw_key: str, ordered: Sequence[GatedEvent]
+) -> tuple[list[tuple[str, list[GatedEvent]]], bool]:
+    """Split directory-grouped logs on a >= 6h post-completion idle gap unless sharing quest tokens."""
+    segments: list[list[GatedEvent]] = [[]]
+    seg_branches: list[set[str]] = [set()]
+    seg_issues: list[set[str]] = [set()]
+    prev_msg_ts: float | None = None
+    saw_goal = False
+    saw_reply = False
+
+    for ev in ordered:
+        branches, issues, _refs = _event_quest_tokens(ev)
+        if ev.kind == KIND_MESSAGE_USER:
+            text = str((ev.payload or {}).get("text") or "")
+            if text and not is_machine_wrapper(text):
+                if (
+                    prev_msg_ts is not None
+                    and (ev.ts - prev_msg_ts) >= IDLE_SPLIT_SECONDS
+                    and saw_goal
+                    and saw_reply
+                    and not is_procedural_rubber_stamp(text)
+                ):
+                    shared = (seg_branches[-1] & branches) or (seg_issues[-1] & issues)
+                    if not shared:
+                        segments.append([])
+                        seg_branches.append(set())
+                        seg_issues.append(set())
+                        saw_goal = False
+                        saw_reply = False
+                if not is_procedural_rubber_stamp(text):
+                    saw_goal = True
+                prev_msg_ts = ev.ts
+        elif ev.kind == KIND_MESSAGE_ASSISTANT:
+            text = str((ev.payload or {}).get("text") or "")
+            if text and not is_machine_wrapper(text):
+                if saw_goal:
+                    saw_reply = True
+                prev_msg_ts = ev.ts
+
+        segments[-1].append(ev)
+        seg_branches[-1].update(branches)
+        seg_issues[-1].update(issues)
+
+    non_empty = [seg for seg in segments if seg]
+    if len(non_empty) <= 1:
+        return [(raw_key, list(ordered))], False
+    return [(f"{raw_key}#q{i}", seg) for i, seg in enumerate(non_empty, start=1)], True
+
+
+def session_quest_groups(events: Sequence[GatedEvent]) -> dict[str, list[GatedEvent]]:
+    """Group session events into coherent quests: 6h directory splits and <= 14d continuations."""
+    raw_buckets: dict[str, list[GatedEvent]] = {}
+    for ev in events:
+        if ev.kind in MESSAGE_KINDS or ev.kind == KIND_SESSION_STARTED:
+            key = _session_key(ev)
+            if key:
+                raw_buckets.setdefault(key, []).append(ev)
+    if not raw_buckets:
+        return {}
+
+    seg_events: dict[str, list[GatedEvent]] = {}
+    seg_raw_key: dict[str, str] = {}
+    raw_to_segs: dict[str, list[str]] = {}
+    was_split_raw: set[str] = set()
+
+    for raw_key, group in raw_buckets.items():
+        ordered = sorted(group, key=lambda ev: (ev.ts, ev.id))
+        dir_grouped = raw_key.startswith(("claude-code:", "jsonl:")) or any(
+            str((ev.payload or {}).get("harness") or "") in {"claude-code", "jsonl"}
+            for ev in ordered
+        )
+        if dir_grouped:
+            pieces, did_split = _split_idle_directory_session(raw_key, ordered)
+        else:
+            pieces, did_split = [(raw_key, ordered)], False
+        if did_split:
+            was_split_raw.add(raw_key)
+        for seg_key, rows in pieces:
+            seg_events[seg_key] = rows
+            seg_raw_key[seg_key] = raw_key
+            raw_to_segs.setdefault(raw_key, []).append(seg_key)
+
+    seg_start = {k: min(ev.ts for ev in rows) for k, rows in seg_events.items()}
+    seg_end = {k: max(ev.ts for ev in rows) for k, rows in seg_events.items()}
+    uf = _UnionFind()
+    span: dict[str, tuple[float, float]] = {}
+    for k in seg_events:
+        uf.find(k)
+        span[k] = (seg_start[k], seg_end[k])
+
+    def try_union(left: str, right: str) -> None:
+        rl, rr = uf.find(left), uf.find(right)
+        if rl == rr:
+            return
+        lo = min(span[rl][0], span[rr][0])
+        hi = max(span[rl][1], span[rr][1])
+        if (hi - lo) > MAX_QUEST_SPAN_SECONDS:
+            return
+        uf.union(rl, rr)
+        root = uf.find(rl)
+        span[root] = (lo, hi)
+
+    branch_owners: dict[str, list[str]] = {}
+    issue_owners: dict[str, list[str]] = {}
+    ref_owners: dict[str, list[str]] = {}
+    long_raw_ids = {raw for raw in raw_buckets if len(raw) >= 12}
+
+    for seg_key, rows in seg_events.items():
+        raw_key = seg_raw_key[seg_key]
+        for ev in rows:
+            parent_session = str((ev.payload or {}).get("parent_session_id") or "")
+            if ev.kind == KIND_SESSION_STARTED and parent_session:
+                for p_seg in raw_to_segs.get(parent_session, ()):
+                    if seg_raw_key[p_seg] != raw_key or raw_key not in was_split_raw:
+                        try_union(seg_key, p_seg)
+            branches, issues, refs = _event_quest_tokens(ev)
+            for b in branches:
+                branch_owners.setdefault(b, []).append(seg_key)
+            for iss in issues:
+                issue_owners.setdefault(iss, []).append(seg_key)
+            for ref in refs:
+                ref_owners.setdefault(ref, []).append(seg_key)
+            text = str((ev.payload or {}).get("text") or "")
+            if text and not is_machine_wrapper(text):
+                low_text = text.lower()
+                for cand_raw in long_raw_ids:
+                    if cand_raw != raw_key and cand_raw.lower() in low_text:
+                        for target_seg in raw_to_segs.get(cand_raw, ()):
+                            try_union(seg_key, target_seg)
+        if len(raw_key) >= 12 and raw_key not in was_split_raw and not raw_key.startswith(("claude-code:", "jsonl:")):
+            ref_owners.setdefault(raw_key.lower(), []).append(seg_key)
+
+    for owners_map in (branch_owners, issue_owners, ref_owners):
+        for seg_list in owners_map.values():
+            uniq = sorted(set(seg_list), key=lambda k: (seg_start[k], k))
+            if len(uniq) < 2:
+                continue
+            anchor = uniq[0]
+            for other in uniq[1:]:
+                try_union(anchor, other)
+
+    components: dict[str, list[str]] = {}
+    for seg_key in seg_events:
+        components.setdefault(uf.find(seg_key), []).append(seg_key)
+
+    grouped: dict[str, list[GatedEvent]] = {}
+    for members in components.values():
+        canonical = min(members, key=lambda k: (seg_start[k], k))
+        merged = [ev for k in members for ev in seg_events[k]]
+        merged.sort(key=lambda ev: (ev.ts, ev.id))
+        grouped[canonical] = merged
+    return grouped
+
+
 def _label_for(events: Sequence[GatedEvent]) -> str:
     """The best human-meaningful gated text in the thread, if any."""
     for event in events:
@@ -161,12 +397,10 @@ def _label_for(events: Sequence[GatedEvent]) -> str:
 
 
 def build_threads(events: Iterable[GatedEvent]) -> list[Thread]:
-    """Group gated events into task families, session lineages and shared subjects."""
+    """Group gated events into task families, quest-linked session lineages and shared subjects."""
     gated = require_gated(events, stage="threads")
-    by_id = {event.id: event for event in gated}
 
     tasks = _UnionFind()
-    sessions = _UnionFind()
 
     for event in gated:
         if event.kind == KIND_TASK_LINK:
@@ -178,19 +412,10 @@ def build_threads(events: Iterable[GatedEvent]) -> list[Thread]:
             key = _task_key(event)
             if key:
                 tasks.find(key)
-        parent_session = str(event.payload.get("parent_session_id") or "")
-        if event.kind == KIND_SESSION_STARTED and parent_session:
-            own = str(event.ref.get("pk") or "")
-            if own:
-                sessions.union(own, parent_session)
-        if event.kind in MESSAGE_KINDS:
-            key = _session_key(event)
-            if key:
-                sessions.find(key)
 
     task_groups: dict[str, list[GatedEvent]] = {}
-    session_groups: dict[str, list[GatedEvent]] = {}
     entity_groups: dict[str, list[GatedEvent]] = {}
+    session_groups = session_quest_groups(gated)
 
     for event in gated:
         if event.kind == KIND_TASK_LINK:
@@ -201,10 +426,7 @@ def build_threads(events: Iterable[GatedEvent]) -> list[Thread]:
                 task_groups.setdefault(tasks.find(key), []).append(event)
                 continue
         if event.kind in MESSAGE_KINDS or event.kind == KIND_SESSION_STARTED:
-            key = _session_key(event)
-            if key:
-                session_groups.setdefault(sessions.find(key), []).append(event)
-                continue
+            continue
         if event.kind in {KIND_CRON_STARTED, KIND_CRON_FINISHED}:
             subject = event.subject or str(event.payload.get("job_id") or "")
             if subject:

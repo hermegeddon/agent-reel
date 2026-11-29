@@ -134,6 +134,8 @@ class EpisodeIR:
     arc_type: str = ""
     #: Opt-in series cast binding: display names -> exact kit slugs (never raw role keys).
     cast_binding: Mapping[str, Any] = field(default_factory=dict)
+    #: Episode-level plain-English <-> technical concept bridges (archived in trace when set).
+    concept_mappings: tuple[Mapping[str, str], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         scene = {
@@ -156,6 +158,11 @@ class EpisodeIR:
             "frame": dict(self.frame),
             **({"arc_type": self.arc_type} if self.arc_type else {}),
             **({"cast_binding": dict(self.cast_binding)} if self.cast_binding else {}),
+            **(
+                {"concept_mappings": [dict(m) for m in self.concept_mappings]}
+                if self.concept_mappings
+                else {}
+            ),
             "panels": [panel.as_dict() for panel in self.panels],
             "scenes": [scene],
         }
@@ -405,6 +412,18 @@ class LLMDialogueWriter:
             }
             if start == 0 and story.get("hook"):
                 payload["hook"] = story["hook"]
+            if story.get("frame_conflict"):
+                payload["frame_conflict"] = str(story["frame_conflict"])
+            if story.get("concept_mappings"):
+                payload["concept_mappings"] = [
+                    {
+                        "source": str(m.get("source") or ""),
+                        "plain": str(m.get("plain") or ""),
+                        **({"metaphor": str(m["metaphor"])} if m.get("metaphor") else {}),
+                    }
+                    for m in story["concept_mappings"]
+                    if isinstance(m, Mapping)
+                ]
             try:
                 response = self.llm.complete_json(
                     prompt=self.SCENE_PROMPT,
@@ -1093,6 +1112,7 @@ def plan_episode(
     title: str | None = None,
     caption_layer: str = "caption",
     quotes_by_event: Mapping[str, str] | None = None,
+    concept_mappings: Sequence[Mapping[str, str]] = (),
 ) -> EpisodeIR:
     """Plan an episode from one arc.
 
@@ -1283,7 +1303,9 @@ def plan_episode(
     line_pool = story_evidence_pool(beats, evidence_map)
 
     def line_support(text: str, own_ids: Sequence[str]) -> tuple[list[str], str]:
-        return support_events(text, own_ids, line_pool, list(line_pool))
+        return support_events(
+            text, own_ids, line_pool, list(line_pool), concept_mappings=concept_mappings
+        )
 
     inserts = 0
     for spec in panel_specs:
@@ -1516,12 +1538,16 @@ def plan_episode(
         if caption_key:
             seen_text.add(caption_key)
 
+        panel_speakers = list(dict.fromkeys(line.speaker for line in lines if line.speaker))
+        ordered_cast = list(dict.fromkeys([*panel_speakers, *( [hero] if hero in cast_names else [] ), *cast_names]))
+        panel_cast = tuple(ordered_cast[:3]) if len(ordered_cast) > 3 else cast_names
+
         panels.append(
             Panel(
                 id=f"{arc.id[-12:]}-p{index}",
                 role=role,
                 shot=spec["shot"],
-                cast=cast_names,
+                cast=panel_cast,
                 pose=spec["pose"],
                 expression=spec["expression"],
                 setting=spec["setting"],
@@ -1577,6 +1603,7 @@ def plan_episode(
         caption_cast_stop=tuple(sorted(cast_stop_words)),
         frame=dict(frame or {}),
         arc_type=str(getattr(arc, "type", "") or ""),
+        concept_mappings=tuple(dict(m) for m in concept_mappings if isinstance(m, Mapping)),
     )
 
 

@@ -45,6 +45,11 @@ def replay(trace: dict[str, Any]) -> dict[str, Any]:
     ]
     caption_pool = {event_id: pool.get(event_id, "") for event_id in archive.get("caption_pool_ids") or []}
     cast_stop = archive.get("cast_stop")
+    concept_mappings = [
+        dict(item)
+        for item in (archive.get("concept_mappings") or [])
+        if isinstance(item, dict)
+    ]
     rows: list[dict[str, Any]] = []
     for panel in trace.get("panels") or []:
         own = list(panel.get("own_event_ids") or [])
@@ -62,7 +67,9 @@ def replay(trace: dict[str, Any]) -> dict[str, Any]:
             if kind == "reaction":
                 got = own
             else:
-                got, _ = support_events(text, own, pool, order)
+                got, _ = support_events(
+                    text, own, pool, order, concept_mappings=concept_mappings
+                )
             rows.append({
                 "panel": panel["id"], "kind": kind, "speaker": line.get("speaker"), "text": text,
                 "cited": line.get("source_event_ids"), "replayed": list(got),
