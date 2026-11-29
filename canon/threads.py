@@ -77,28 +77,46 @@ LIFECYCLE_RANK: dict[str, int] = {
 
 IDLE_SPLIT_SECONDS = 6 * 3600.0
 MAX_QUEST_SPAN_SECONDS = 14 * 86400.0
+MAX_QUEST_SEGMENTS = 4
+MAX_QUEST_EVENTS = 260
 DEFAULT_GIT_BRANCHES = frozenset(
     {"main", "master", "develop", "dev", "trunk", "head", "production", "staging"}
 )
+_FILE_EXT_RE = re.compile(
+    r"\.(?:py|md|json|ya?ml|toml|txt|xml|html|css|ts|tsx|js|jsx|sh|ps1|cmd|log|db|sql|png|jpg|svg|lock|ini|cfg)$",
+    re.IGNORECASE,
+)
 _BRANCH_TEXT_RE = re.compile(
-    r"\b(?:feat|feature|fix|bugfix|hotfix|claude|codex)/[a-z0-9._\-]{4,}\b",
+    r"(?<![./\\~\w\-])(?:feat|feature|fix|bugfix|hotfix)/[a-z0-9._\-]{4,}\b(?!/[a-z0-9._\-])",
     re.IGNORECASE,
 )
 _KANBAN_ID_RE = re.compile(r"\bt_[0-9a-f]{6,}\b", re.IGNORECASE)
 _BEADS_HASH_RE = re.compile(
-    r"\b([a-z]{2,12}-(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{3,5})(?:\.\d+)?\b",
+    r"(?<![./\\~\w\-])([a-z]{2,8}-(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{3,4})(?:\.\d+)?(?![/.\-\w])",
     re.IGNORECASE,
 )
-_BEADS_SUBTASK_RE = re.compile(r"\b([a-z]{2,12}-[a-z0-9]{3,5})\.\d+\b", re.IGNORECASE)
+_BEADS_SUBTASK_RE = re.compile(
+    r"(?<![./\\~\w\-])([a-z]{2,8}-[a-z0-9]{3,4})\.\d+(?![/.\-\w])",
+    re.IGNORECASE,
+)
 _BEADS_CMD_RE = re.compile(
     r"(?:\bbd\s+(?:show|update|claim|close|comment|heartbeat|ready)\s+|"
-    r"\bbeads\s+(?:epic|issue|task)\s+)`?([a-z]{2,12}-[a-z0-9]{3,5})(?:\.\d+)?`?",
+    r"\bbeads\s+(?:epic|issue|task)\s+)`?([a-z]{2,8}-[a-z0-9]{3,4})(?:\.\d+)?`?(?![/\-\w])",
+    re.IGNORECASE,
+)
+_NON_BEADS_SUFFIX_RE = re.compile(
+    r"^(?:\d+[kmgtb]|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\d+|"
+    r"dev\d*|v\d+[a-z0-9]*|rc\d+|e2e|p\d+|w\d+|x\d+|s\d+)$",
     re.IGNORECASE,
 )
 _NON_BEADS_PREFIXES = frozenset(
     {
         "gpt", "claude", "gemini", "qwen", "llama", "deepseek", "mistral",
         "utf", "iso", "sha", "md5", "http", "https", "ipv", "arm", "win", "wsl",
+        "sahil", "acumatica", "astra", "review", "fake", "local", "test", "node",
+        "deleg", "pulse", "hermes", "openai", "google", "codex", "python",
+        "phase", "slice", "step", "round", "item", "part", "line", "port",
+        "exit", "code", "user", "host", "main", "feat", "task",
     }
 )
 _SESSION_REF_RE = re.compile(
@@ -181,8 +199,8 @@ def _session_key(event: GatedEvent) -> str | None:
 
 def _valid_beads_token(token: str) -> str:
     low = token.strip("`.,;:!?\"'()[]{}").lower()
-    prefix = low.split("-", 1)[0]
-    if not prefix or prefix in _NON_BEADS_PREFIXES:
+    prefix, sep, suffix = low.partition("-")
+    if not sep or prefix in _NON_BEADS_PREFIXES or _NON_BEADS_SUFFIX_RE.match(suffix):
         return ""
     return low
 
@@ -204,26 +222,34 @@ def _event_quest_tokens(event: GatedEvent) -> tuple[set[str], set[str], set[str]
 
     text = str(payload.get("text") or "")
     if text and not is_machine_wrapper(text):
+        p_branches: set[str] = set()
+        p_issues: set[str] = set()
+        p_refs: set[str] = set()
         for m in _BRANCH_TEXT_RE.finditer(text):
             token = m.group(0).rstrip(".,;:!?)\"'`").lower()
-            if token and token not in DEFAULT_GIT_BRANCHES:
-                branches.add(token)
+            if token and token not in DEFAULT_GIT_BRANCHES and not _FILE_EXT_RE.search(token):
+                p_branches.add(token)
         for m in _KANBAN_ID_RE.finditer(text):
-            issues.add(m.group(0).lower())
+            p_issues.add(m.group(0).lower())
         for m in _BEADS_HASH_RE.finditer(text):
             clean = _valid_beads_token(m.group(1))
             if clean:
-                issues.add(clean)
+                p_issues.add(clean)
         for m in _BEADS_SUBTASK_RE.finditer(text):
             clean = _valid_beads_token(m.group(1))
             if clean:
-                issues.add(clean)
+                p_issues.add(clean)
         for m in _BEADS_CMD_RE.finditer(text):
             clean = _valid_beads_token(m.group(1))
             if clean:
-                issues.add(clean)
+                p_issues.add(clean)
         for m in _SESSION_REF_RE.finditer(text):
-            refs.add(m.group(0).lower())
+            p_refs.add(m.group(0).lower())
+        # Digest/status summaries enumerate multiple unrelated sessions or issues; skip prose glue.
+        if len(p_refs) < 2 and (len(p_branches) + len(p_issues)) < 3:
+            branches.update(p_branches)
+            issues.update(p_issues)
+            refs.update(p_refs)
     return branches, issues, refs
 
 
@@ -312,8 +338,23 @@ def session_quest_groups(events: Sequence[GatedEvent]) -> dict[str, list[GatedEv
 
     seg_start = {k: min(ev.ts for ev in rows) for k, rows in seg_events.items()}
     seg_end = {k: max(ev.ts for ev in rows) for k, rows in seg_events.items()}
+    wrapper_segs: set[str] = set()
+    for seg_key, rows in seg_events.items():
+        first_user = next(
+            (
+                str((ev.payload or {}).get("text") or "")
+                for ev in rows
+                if ev.kind == KIND_MESSAGE_USER and str((ev.payload or {}).get("text") or "").strip()
+            ),
+            "",
+        )
+        if first_user and is_machine_wrapper(first_user):
+            wrapper_segs.add(seg_key)
+
     uf = _UnionFind()
     span: dict[str, tuple[float, float]] = {}
+    comp_events = {k: len(rows) for k, rows in seg_events.items()}
+    comp_segs = {k: 1 for k in seg_events}
     for k in seg_events:
         uf.find(k)
         span[k] = (seg_start[k], seg_end[k])
@@ -326,23 +367,43 @@ def session_quest_groups(events: Sequence[GatedEvent]) -> dict[str, list[GatedEv
         hi = max(span[rl][1], span[rr][1])
         if (hi - lo) > MAX_QUEST_SPAN_SECONDS:
             return
+        total_events = comp_events[rl] + comp_events[rr]
+        total_segs = comp_segs[rl] + comp_segs[rr]
         uf.union(rl, rr)
         root = uf.find(rl)
         span[root] = (lo, hi)
+        comp_events[root] = total_events
+        comp_segs[root] = total_segs
+
+    def try_heuristic_union(left: str, right: str) -> None:
+        rl, rr = uf.find(left), uf.find(right)
+        if rl == rr:
+            return
+        if (comp_segs[rl] + comp_segs[rr]) > MAX_QUEST_SEGMENTS:
+            return
+        if (comp_events[rl] + comp_events[rr]) > MAX_QUEST_EVENTS:
+            return
+        try_union(rl, rr)
 
     branch_owners: dict[str, list[str]] = {}
     issue_owners: dict[str, list[str]] = {}
     ref_owners: dict[str, list[str]] = {}
-    long_raw_ids = {raw for raw in raw_buckets if len(raw) >= 12}
+    long_raw_ids = {
+        raw for raw in raw_buckets
+        if len(raw) >= 12 and not raw.startswith(("claude-code:", "jsonl:"))
+    }
 
     for seg_key, rows in seg_events.items():
         raw_key = seg_raw_key[seg_key]
+        is_wrapper = seg_key in wrapper_segs
         for ev in rows:
             parent_session = str((ev.payload or {}).get("parent_session_id") or "")
             if ev.kind == KIND_SESSION_STARTED and parent_session:
                 for p_seg in raw_to_segs.get(parent_session, ()):
                     if seg_raw_key[p_seg] != raw_key or raw_key not in was_split_raw:
                         try_union(seg_key, p_seg)
+            if is_wrapper:
+                continue
             branches, issues, refs = _event_quest_tokens(ev)
             for b in branches:
                 branch_owners.setdefault(b, []).append(seg_key)
@@ -353,21 +414,32 @@ def session_quest_groups(events: Sequence[GatedEvent]) -> dict[str, list[GatedEv
             text = str((ev.payload or {}).get("text") or "")
             if text and not is_machine_wrapper(text):
                 low_text = text.lower()
-                for cand_raw in long_raw_ids:
-                    if cand_raw != raw_key and cand_raw.lower() in low_text:
-                        for target_seg in raw_to_segs.get(cand_raw, ()):
-                            try_union(seg_key, target_seg)
-        if len(raw_key) >= 12 and raw_key not in was_split_raw and not raw_key.startswith(("claude-code:", "jsonl:")):
+                matched_raws = [
+                    cand_raw for cand_raw in long_raw_ids
+                    if cand_raw != raw_key and cand_raw.lower() in low_text
+                ]
+                if len(matched_raws) == 1:
+                    for target_seg in raw_to_segs.get(matched_raws[0], ()):
+                        if target_seg not in wrapper_segs:
+                            try_heuristic_union(seg_key, target_seg)
+        if (
+            not is_wrapper
+            and len(raw_key) >= 12
+            and raw_key not in was_split_raw
+            and not raw_key.startswith(("claude-code:", "jsonl:"))
+        ):
             ref_owners.setdefault(raw_key.lower(), []).append(seg_key)
 
     for owners_map in (branch_owners, issue_owners, ref_owners):
         for seg_list in owners_map.values():
             uniq = sorted(set(seg_list), key=lambda k: (seg_start[k], k))
-            if len(uniq) < 2:
+            if len(uniq) < 2 or len(uniq) > MAX_QUEST_SEGMENTS:
+                continue
+            if sum(len(seg_events[k]) for k in uniq) > MAX_QUEST_EVENTS:
                 continue
             anchor = uniq[0]
             for other in uniq[1:]:
-                try_union(anchor, other)
+                try_heuristic_union(anchor, other)
 
     components: dict[str, list[str]] = {}
     for seg_key in seg_events:

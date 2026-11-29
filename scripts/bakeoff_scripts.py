@@ -166,6 +166,8 @@ def _render_section_lines(label: str, summary: Mapping[str, Any]) -> list[str]:
             lines.append(f"- Logline: {fields.get('logline', '')}")
             if syn.get("refused"):
                 lines.append(f"- Synopsis refused: `{syn['refused']}`")
+        if syn.get("panel_anchors"):
+            lines.append(f"- Panel anchors: {syn['panel_anchors']}")
         if ep.get("concept_mappings"):
             lines.append("- Concept mappings:")
             for cm in ep["concept_mappings"]:
@@ -304,6 +306,9 @@ def run_bakeoff(args: argparse.Namespace) -> int:
             format=args.format,
             strip_panels=args.panels,
             tone=str(getattr(args, "tone", "") or "auto"),
+            wording=str(getattr(args, "wording", "") or "meaning"),
+            strict_captions=bool(getattr(args, "strict_captions", False)),
+            real_lines=not bool(getattr(args, "no_real_lines", False)),
             voices=_kit_voices(resolved_assets),
             use_model=use_model,
             writer_llm=writer_llm,
@@ -356,6 +361,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--panels", type=int, default=0)
     parser.add_argument("--min-strip-panels", type=int, default=4)
     parser.add_argument("--tone", default="auto")
+    parser.add_argument(
+        "--wording",
+        default="meaning",
+        choices=("meaning", "strict"),
+        help="Rewording mode ('meaning' enables full story_mode matching reel_cli.py).",
+    )
+    parser.add_argument("--strict-captions", action="store_true")
+    parser.add_argument("--no-real-lines", action="store_true")
     parser.add_argument("--harness", default="hermes")
     parser.add_argument("--all-profiles", action="store_true")
     parser.add_argument("--cast-config", default="")

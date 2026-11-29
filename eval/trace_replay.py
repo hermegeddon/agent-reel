@@ -61,8 +61,10 @@ def replay(trace: dict[str, Any]) -> dict[str, Any]:
                 "cited": panel.get("caption_source_event_ids"), "replayed": got,
                 "match": got == list(panel.get("caption_source_event_ids") or []),
             })
-        for line in panel.get("lines") or []:
+        panel_lines = list(panel.get("lines") or [])
+        for idx, line in enumerate(panel_lines):
             text = str(line.get("text") or "")
+            cited = list(line.get("source_event_ids") or [])
             kind = line_kind(text)
             if kind == "reaction":
                 got = own
@@ -70,10 +72,43 @@ def replay(trace: dict[str, Any]) -> dict[str, Any]:
                 got, _ = support_events(
                     text, own, pool, order, concept_mappings=concept_mappings
                 )
+            # split_for_balloons splits one grounded sentence group across consecutive lines
+            # that keep the same speaker and shared source_event_ids.
+            if list(got) != cited and cited:
+                speaker = line.get("speaker")
+                start = idx
+                while (
+                    start > 0
+                    and panel_lines[start - 1].get("speaker") == speaker
+                    and list(panel_lines[start - 1].get("source_event_ids") or []) == cited
+                ):
+                    start -= 1
+                end = idx
+                while (
+                    end + 1 < len(panel_lines)
+                    and panel_lines[end + 1].get("speaker") == speaker
+                    and list(panel_lines[end + 1].get("source_event_ids") or []) == cited
+                ):
+                    end += 1
+                if end > start:
+                    joined = " ".join(
+                        str(panel_lines[k].get("text") or "").strip()
+                        for k in range(start, end + 1)
+                        if str(panel_lines[k].get("text") or "").strip()
+                    )
+                    joined_kind = line_kind(joined)
+                    if joined_kind == "reaction":
+                        joined_got = own
+                    else:
+                        joined_got, _ = support_events(
+                            joined, own, pool, order, concept_mappings=concept_mappings
+                        )
+                    if list(joined_got) == cited:
+                        kind, got = joined_kind, joined_got
             rows.append({
                 "panel": panel["id"], "kind": kind, "speaker": line.get("speaker"), "text": text,
                 "cited": line.get("source_event_ids"), "replayed": list(got),
-                "match": list(got) == list(line.get("source_event_ids") or []),
+                "match": list(got) == cited,
             })
     inexact = list(archive.get("regated_ids") or [])
     return {

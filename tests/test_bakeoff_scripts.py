@@ -117,3 +117,12 @@ def test_bakeoff_live_client_does_not_default_to_localhost_api(monkeypatch):
     assert client.llm.provider == "openai-codex"
     assert client.llm.model == "gpt-6.2-astra"
     assert client.llm.reasoning_effort == "high"
+
+
+def test_bakeoff_defaults_to_meaning_wording_story_mode(tmp_path):
+    from adapters.hermes.pipeline import PipelineConfig
+
+    args = build_parser().parse_args(["--out-dir", "scratch-out"])
+    assert args.wording == "meaning"
+    cfg = PipelineConfig(data_dir=tmp_path, wording=args.wording)
+    assert cfg.wording == "meaning"

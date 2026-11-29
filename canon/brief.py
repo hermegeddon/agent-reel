@@ -44,11 +44,17 @@ TEXT_KEYS = ("text", "title", "summary", "body", "message")
 _MACHINE_WRAPPER_PREFIXES = (
     "[important:",
     "[recent summary",
+    "[async delegation",
+    "[cron",
     "pulse follow-up ",
     "pulse check ",
+    "pulse report ",
+    "pulse summary ",
     "<environment_context",
     "<user_instructions",
     "context:",
+    "user explicitly authorizes ",
+    "system:",
 )
 
 _RUBBER_STAMP_LEAD = (

@@ -298,3 +298,125 @@ def test_story_matched_idea_deck_concept_map_trace_replay_and_director_motifs():
     direct(ir.as_dict(), story_text="x", complete_json=dir_model, motifs=["glowing brass blueprint table"])
     assert "visual_motifs" in seen_payloads[0]
     assert "glowing brass blueprint table" in seen_payloads[0]["visual_motifs"]
+
+
+def test_quest_grouping_rejects_paths_handles_metrics_hubs_and_wrapper_sessions():
+    from canon.brief import is_machine_wrapper
+
+    assert is_machine_wrapper("[ASYNC DELEGATION BATCH COMPLETE — deleg_a0b4f8c6] results ready")
+    assert is_machine_wrapper("Pulse report pe8f49712-1. Pulse went through.")
+    assert is_machine_wrapper("User explicitly authorizes ONE further bounded repair.")
+
+    events = [
+        _msg("s-path-1", KIND_MESSAGE_USER, "Inspect ~/.codex/sessions and claude/projects.", 10.0),
+        _msg("s-path-2", KIND_MESSAGE_USER, "Check Sahil-SS9/agent-reel and fix/launcher-final.xml.", 20.0),
+        _msg("s-metric-1", KIND_MESSAGE_USER, "Benchmark astra-900k on acumatica-dev2 for fake-e2e.", 30.0),
+        _msg("s-metric-2", KIND_MESSAGE_USER, "Run review-oct26 against astra-900k and fake-e2e.", 40.0),
+        # Machine wrapper digest session referencing multiple sessions must not glue them together.
+        _msg(
+            "s-wrap",
+            KIND_MESSAGE_USER,
+            "[ASYNC DELEGATION BATCH COMPLETE — deleg_a0b4f8c6] checked s-path-1 and s-path-2 on reel-c2m.",
+            50.0,
+        ),
+        _msg("s-wrap", KIND_MESSAGE_ASSISTANT, "Digest logged.", 51.0),
+    ]
+    # Broad epic mentioned across 6 independent sessions must not mega-chain them.
+    for i in range(6):
+        events.append(_msg(f"s-epic-{i}", KIND_MESSAGE_USER, f"Work item {i} under reel-c2m.", 100.0 + i))
+
+    groups = session_quest_groups(events)
+    for sid in ("s-path-1", "s-path-2", "s-metric-1", "s-metric-2", "s-wrap"):
+        assert len(groups[sid]) == (2 if sid == "s-wrap" else 1)
+    for i in range(6):
+        assert len(groups[f"s-epic-{i}"]) == 1
+
+
+def test_trace_replay_accepts_split_for_balloons_contiguous_run():
+    from canon.episode import pool_digest, support_events
+
+    ev1 = seal(
+        build_event(
+            source="message",
+            kind=KIND_MESSAGE_ASSISTANT,
+            ts=10.0,
+            profile="default",
+            actor="default",
+            subject="s-split",
+            payload={
+                "role": "assistant",
+                "text": "The timeout blocked deploy completely.",
+                "session_id": "s-split",
+            },
+            store="main",
+            table="messages",
+            pk="ev-split-1",
+        ),
+        {
+            "role": "assistant",
+            "text": "The timeout blocked deploy completely.",
+            "session_id": "s-split",
+        },
+    )
+    ev2 = seal(
+        build_event(
+            source="message",
+            kind=KIND_MESSAGE_ASSISTANT,
+            ts=20.0,
+            profile="default",
+            actor="default",
+            subject="s-split",
+            payload={
+                "role": "assistant",
+                "text": "Twelve checks had eight replacements, all approved.",
+                "session_id": "s-split",
+            },
+            store="main",
+            table="messages",
+            pk="ev-split-2",
+        ),
+        {
+            "role": "assistant",
+            "text": "Twelve checks had eight replacements, all approved.",
+            "session_id": "s-split",
+        },
+    )
+    pool = {ev1.id: ev1.payload["text"], ev2.id: ev2.payload["text"]}
+    order = [ev1.id, ev2.id]
+    own = [ev2.id]
+    full_text = "Timeout blocked deploy. Twelve checks had eight replacements, all approved."
+    cited, _ = support_events(full_text, own, pool, order)
+    assert set(cited) == {ev1.id, ev2.id}
+    trace = {
+        "evidence_pool": {
+            "sha256": pool_digest(pool),
+            "order": order,
+            "events": pool,
+            "caption_pool_ids": [ev1.id, ev2.id],
+            "fact_source_texts": [],
+            "regated_ids": [],
+        },
+        "facts": [],
+        "panels": [
+            {
+                "id": "p6",
+                "own_event_ids": own,
+                "caption": "",
+                "lines": [
+                    {
+                        "speaker": "Kensei",
+                        "text": "Timeout blocked deploy.",
+                        "source_event_ids": list(cited),
+                    },
+                    {
+                        "speaker": "Kensei",
+                        "text": "Twelve checks had eight replacements, all approved.",
+                        "source_event_ids": list(cited),
+                    },
+                ],
+            }
+        ],
+    }
+    res = replay(trace)
+    assert res["ok"] is True
+    assert res["matched"] == res["replayed"] == 2
