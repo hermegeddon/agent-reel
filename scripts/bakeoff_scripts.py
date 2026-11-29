@@ -203,6 +203,46 @@ def render_comparison_markdown(
     return "\n".join(lines)
 
 
+def _activate_hermes_site_packages(agent_dir: Path, home_dir: Path | None) -> None:
+    """Add committed Hermes venv site-packages read-only without running hermes_bootstrap."""
+    import site
+
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    agent_str = str(agent_dir)
+    if agent_str not in sys.path:
+        sys.path.insert(1, agent_str)
+    try:
+        from pm.environments import committed_venv, site_packages
+    except ImportError:
+        return
+
+    roots = [agent_dir]
+    if home_dir is not None:
+        roots.append(home_dir / "hermes-agent")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        env = committed_venv(root)
+        if env is not None:
+            sp = site_packages(env)
+            if sp.is_dir():
+                site.addsitedir(str(sp))
+                break
+
+    repo_str = str(REPO_ROOT)
+    sys.path[:] = [
+        repo_str,
+        agent_str,
+        *[p for p in sys.path if p not in (repo_str, agent_str)],
+    ]
+
+
 def _build_live_writer_client(args: argparse.Namespace) -> Any:
     """Build the live writer client: OpenAI-compat URL if given, else Hermes PluginLlm."""
     llm_base_url = str(getattr(args, "llm_base_url", "") or "").strip()
@@ -222,14 +262,10 @@ def _build_live_writer_client(args: argparse.Namespace) -> Any:
 
     hermes_agent_dir = str(getattr(args, "hermes_agent_dir", "") or "").strip()
     if hermes_agent_dir:
-        resolved_agent = str(Path(hermes_agent_dir).expanduser().resolve())
-        if resolved_agent not in sys.path:
-            # Keep REPO_ROOT first so worktree canon/adapters stay shadowing any installed copy.
-            sys.path.insert(1, resolved_agent)
-        try:
-            import hermes_bootstrap  # noqa: F401
-        except ImportError:
-            pass
+        agent_dir = Path(hermes_agent_dir).expanduser().resolve()
+        home_raw = str(getattr(args, "home", "") or "").strip()
+        home_dir = Path(home_raw).expanduser().resolve() if home_raw else None
+        _activate_hermes_site_packages(agent_dir, home_dir)
 
     from agent.plugin_llm import PluginLlm
     from adapters.hermes.plugin_llm import PluginLLMClient
