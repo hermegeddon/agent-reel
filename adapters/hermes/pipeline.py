@@ -31,7 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Iterable, Sequence
 
-from canon.brief import CHAPTER_MAX_TURNS, MAX_TURNS, build_brief, entail_brief
+from canon.brief import CHAPTER_MAX_TURNS, MAX_TURNS, BriefTurn, build_brief, entail_brief
 from canon.story import DEFAULT_VOICES, edit_script, jobs_for, write_synopsis
 from canon.selection import select_stories
 from canon.threads import beats_by_thread, thread_index
@@ -50,6 +50,7 @@ from canon.episode import (
     EpisodeIR,
     LLMDialogueWriter,
     TemplateDialogueWriter,
+    _compact_evidence,
     plan_episode,
     usable_anchor_count,
     validate_ir,
@@ -432,6 +433,7 @@ def episode_trace(
             "cited_outside_pool": outside,
             "regated_ids": regated,
             "caption_pool_ids": list(getattr(ir, "caption_pool_ids", ()) or ()),
+            "cast_stop": list(getattr(ir, "caption_cast_stop", ()) or ()),
             "fact_source_texts": sources,
             "how_to_replay": "python -m eval.trace_replay <trace.json>",
         },
@@ -485,6 +487,84 @@ def _trim_arc(arc: Any, panels: int) -> Any:
         if role not in keep:
             trimmed.pop(role)
     return replace(arc, roles=trimmed)
+
+
+def _merge_rewrite_notes(
+    panels: Sequence[Any],
+    problems: Sequence[Mapping[str, Any]],
+    jargon_panels: Mapping[str, Sequence[str]],
+) -> dict[str, str]:
+    """Normalize editor problem keys and dropped-jargon hints into per-panel rewrite notes."""
+    id_to_key: dict[str, str] = {}
+    pos_to_key: dict[str, str] = {}
+    role_to_key: dict[str, str] = {}
+    inserts = 0
+    for idx, panel in enumerate(panels, start=1):
+        role = str(getattr(panel, "role", ""))
+        pid = str(getattr(panel, "id", ""))
+        if role == "insert":
+            inserts += 1
+            writer_key = f"insert-{inserts}"
+        else:
+            writer_key = role
+            role_to_key[role] = writer_key
+        if pid:
+            id_to_key[pid] = writer_key
+        pos_to_key[str(idx)] = writer_key
+        pos_to_key[f"p{idx}"] = writer_key
+
+    grouped: dict[str, list[str]] = {}
+
+    def add_note(key: str, text: str) -> None:
+        cleaned = " ".join(str(text or "").split())
+        if not key or not cleaned:
+            return
+        bucket = grouped.setdefault(key, [])
+        if cleaned not in bucket:
+            bucket.append(cleaned)
+
+    for item in problems:
+        raw = str(item.get("panel") or "").strip()
+        tail = raw.rsplit("-", 1)[-1]
+        key = (
+            id_to_key.get(raw)
+            or pos_to_key.get(raw)
+            or pos_to_key.get(tail)
+            or role_to_key.get(raw)
+            or tail
+        )
+        add_note(key, str(item.get("issue") or ""))
+
+    for raw_key, issues in jargon_panels.items():
+        for issue in issues:
+            add_note(str(raw_key), issue)
+
+    return {key: "; ".join(bucket) for key, bucket in grouped.items()}
+
+
+def _reanchor_brief_turns(
+    brief: Any,
+    panel_anchors: Mapping[str, str],
+    target_roles: Sequence[str],
+) -> Any | None:
+    """Rebuild ``brief.turns`` from validated ``panel_anchors`` if they span cleanly."""
+    if not panel_anchors:
+        return None
+    by_id: dict[str, BriefTurn] = {}
+    for turn in getattr(brief, "shortlist", ()) or ():
+        if getattr(turn, "event_id", ""):
+            by_id[turn.event_id] = turn
+    for turn in getattr(brief, "turns", ()) or ():
+        if getattr(turn, "event_id", "") and turn.event_id not in by_id:
+            by_id[turn.event_id] = turn
+    chosen = tuple(
+        by_id[eid]
+        for role in target_roles
+        if (eid := panel_anchors.get(role)) and eid in by_id
+    )
+    if len(chosen) < 3:
+        return None
+    return replace(brief, turns=chosen)
 
 
 _SCRIPT_IR_NUM_RE = re.compile(r"^script-ir-(\d+)\.json$")
@@ -1482,15 +1562,23 @@ def run_pipeline(
             if raw_title and raw_title.lower()[:24] in owner_haystack:
                 raw_title = "A session" if candidate.kind == "session" else "A task"
             derived_title = trim_caption(raw_title, max_words=6)
-            title, title_source = write_title(
-                writer_cached if config.use_model else None,
-                beats=episode_beats,
-                derived=derived_title,
-                hero=effective_hero,
-                gate=grounder,
-                evidence=brief.text(),
-                alias=alias_book.resolve,
+            story_mode = (
+                config.wording == "meaning" and config.use_model
+                and config.writer is None and isinstance(writer, LLMDialogueWriter)
             )
+            if story_mode:
+                title = derived_title or ("A session" if candidate.kind == "session" else "A task")
+                title_source = "derived"
+            else:
+                title, title_source = write_title(
+                    writer_cached if config.use_model else None,
+                    beats=episode_beats,
+                    derived=derived_title,
+                    hero=effective_hero,
+                    gate=grounder,
+                    evidence=brief.text(),
+                    alias=alias_book.resolve,
+                )
             if arc.id in used_arcs:
                 # Two candidates can resolve to the same thread; a strip is told once.
                 skipped.append({"key": candidate.key, "reason": "thread already told"})
@@ -1536,20 +1624,89 @@ def run_pipeline(
 
             # V6-V8: story mode - a plain-English synopsis first, the script written from
             # it in character voices, then an editor read and at most one rewrite pass.
-            story_mode = (
-                config.wording == "meaning" and config.use_model
-                and config.writer is None and isinstance(writer, LLMDialogueWriter)
-            )
             story_info: dict[str, Any] | None = None
             try:
                 if story_mode:
+                    story_event_map = {event.id: event for event in story_t_events}
+                    shortlist_payload: list[dict[str, str]] = []
+                    target_roles: list[str] = []
+                    if (
+                        config.format == "strip"
+                        and usable_anchor_count(thread_beats, brief=brief, evidence=evidence_map) < 3
+                    ):
+                        mapped_shortlist = [
+                            turn
+                            for turn in (getattr(brief, "shortlist", ()) or ())
+                            if cast_cfg is None or _is_mapped_event(turn.event_id)
+                        ]
+                        if len(mapped_shortlist) > len(brief.turns):
+                            shortlist_payload = [
+                                {
+                                    "event_id": turn.event_id,
+                                    "actor": actors_by_event.get(turn.event_id) or turn.actor,
+                                    "text": _compact_evidence(turn.text, head=140, tail=180),
+                                }
+                                for turn in mapped_shortlist
+                            ]
+                            target_roles = [role for role in ARC_ROLES if role in arc.roles]
                     synopsis = write_synopsis(
-                        writer_cached.complete_json, title=title, facts_text=thread_facts_text,
-                        brief_text=brief.text(), gate=grounder,
+                        writer_cached.complete_json,
+                        title=title,
+                        facts_text=thread_facts_text,
+                        brief_text=brief.text(),
+                        gate=grounder,
+                        shortlist=shortlist_payload,
+                        target_roles=target_roles,
                     )
+                    reanchored = _reanchor_brief_turns(
+                        brief, synopsis.panel_anchors, target_roles
+                    )
+                    if reanchored is not None:
+                        new_arc, new_beats = build_brief_arc(
+                            reanchored,
+                            story_event_map,
+                            thread_kind=arc.thread_kind,
+                            thread_label=arc.thread_label,
+                        )
+                        if new_arc is not None:
+                            new_arc = replace(
+                                new_arc,
+                                type=classify_arc_type(
+                                    goal=reanchored.goal,
+                                    turns=turn_texts(reanchored),
+                                    outcome=reanchored.outcome,
+                                ),
+                            )
+                            if config.format == "strip" and config.strip_panels:
+                                new_arc = _trim_arc(new_arc, config.strip_panels)
+                            new_idx = {b.id: b for b in new_beats}
+                            new_anchors = {
+                                eid
+                                for bid in new_arc.roles.values()
+                                for eid in (new_idx[bid].event_ids if bid in new_idx else ())
+                            }
+                            if not (new_anchors & used_anchors) and new_arc.id not in used_arcs:
+                                brief = reanchored
+                                arc = new_arc
+                                episode_beats = new_beats
+                                anchor_events = new_anchors
+                                thread_facts = build_facts(
+                                    brief, story_event_map, display=cast_map, hero=effective_hero
+                                )
+                                thread_facts_text = facts_text(thread_facts)
                     if synopsis.fields.get("title"):
                         # V6: a story title from the checked synopsis beats "A session".
                         title, title_source = alias_book.resolve(synopsis.fields["title"]), "synopsis"
+                    else:
+                        title, title_source = write_title(
+                            writer_cached,
+                            beats=episode_beats,
+                            derived=derived_title,
+                            hero=effective_hero,
+                            gate=grounder,
+                            evidence=brief.text(),
+                            alias=alias_book.resolve,
+                        )
                     from canon.tones import auto_tone, parse_tone
 
                     if str(config.tone).strip().lower() == "auto":
@@ -1571,6 +1728,7 @@ def run_pipeline(
                         "tone": tone.writer_text(),
                         "voices": story_voices,
                         "synopsis": synopsis.text(),
+                        "synopsis_fields": dict(synopsis.fields),
                         "hook": synopsis.fields.get("hook", ""),
                         "jobs": jobs_for(arc.type, hero=effective_hero, agent=primary_agent),
                         "notes": {},
@@ -1585,8 +1743,12 @@ def run_pipeline(
                                          cast=cast_names)
                     reviews = [review]
                     jargon = first_writer.jargon_dropped
-                    if 0 < review["score"] < 4 and review["problems"]:
-                        notes = {str(item["panel"]).rsplit("-", 1)[-1]: item["issue"] for item in review["problems"]}
+                    notes = _merge_rewrite_notes(
+                        episode_ir.panels,
+                        review.get("problems") or () if 0 < review["score"] < 4 else (),
+                        first_writer.jargon_panels,
+                    )
+                    if notes:
                         second_writer = LLMDialogueWriter(writer_cached, cast, story=dict(story_ctx, notes=notes))
                         try:
                             second = _plan(second_writer, narration)
@@ -1597,7 +1759,13 @@ def run_pipeline(
                                                   [p.as_dict() for p in second.panels], synopsis=synopsis.text(), tone=tone.label,
                                                   cast=cast_names)
                             reviews.append(review2)
-                            if len(second.panels) >= len(episode_ir.panels) - 1 and review2["score"] >= review["score"]:
+                            if (
+                                len(second.panels) >= len(episode_ir.panels) - 1
+                                and (
+                                    review2["score"] >= review["score"]
+                                    or second_writer.jargon_dropped < first_writer.jargon_dropped
+                                )
+                            ):
                                 episode_ir = second
                                 jargon = second_writer.jargon_dropped
                     story_info = {"arc_type": arc.type, "synopsis": synopsis.as_dict(), "editor": reviews, "jargon_dropped": jargon,

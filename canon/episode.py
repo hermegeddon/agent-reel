@@ -20,18 +20,17 @@ from typing import Any, Iterable, Mapping, Protocol, Sequence
 
 from canon.arcs import ARC_ROLES, Arc
 from canon.beats import Beat
-from canon.casting import build_cast_map, speaker_for
+from canon.casting import speaker_for
 from canon.canon import Canon
 from canon.events import make_event_id
 from canon.caption import (
     MAX_OWNER_QUOTE_WORDS,
     caption_problem,
-    compose_caption,
     looks_like_provenance,
     trim_at_boundary,
     trim_caption,
 )
-from canon.grounding import ClaimGate, ClaimReport, GroundingReport
+from canon.grounding import ClaimGate, GroundingReport
 from canon.llm import CachedLLM, LLMError
 from canon.reallines import real_lines_for
 
@@ -127,6 +126,7 @@ class EpisodeIR:
     #: every citation replays deterministically.
     citation_pool: Mapping[str, str] = field(default_factory=dict)
     caption_pool_ids: tuple[str, ...] = ()
+    caption_cast_stop: tuple[str, ...] = ()
     #: M3: the idea-deck frame this chapter was drawn from (world, villain, genre, motif,
     #: shot). Kept so the director can honour it and a reader can see why it looks different.
     frame: Mapping[str, Any] = field(default_factory=dict)
@@ -238,6 +238,43 @@ class TemplateDialogueWriter:
         return out
 
 
+def _compact_evidence(text: str, *, head: int = 340, tail: int = 440) -> str:
+    """Keep both opening setup and closing result/figures within a character budget."""
+    raw = str(text or "").strip()
+    if not raw or len(raw) <= head + tail + 20:
+        return raw
+    front = raw[:head]
+    if len(raw) > head and not raw[head].isspace() and " " in front:
+        cut = front.rfind(" ")
+        if cut > head // 2:
+            front = front[:cut]
+    back = raw[-tail:]
+    if len(raw) > tail and not raw[-tail - 1].isspace() and " " in back:
+        cut = back.find(" ")
+        if 0 < cut < tail // 2:
+            back = back[cut + 1:]
+    return f"{front.rstrip()} ... {back.lstrip()}"
+
+
+def _story_beat_for_role(role: str, synopsis_fields: Mapping[str, str]) -> str:
+    """Map an arc panel role to the matching synopsis story element(s)."""
+    if not isinstance(synopsis_fields, Mapping):
+        return ""
+    if role == "setup":
+        parts = [synopsis_fields.get("want", ""), synopsis_fields.get("stakes", "")]
+        return " ".join(p.strip() for p in parts if isinstance(p, str) and p.strip())
+    if role == "hidden_problem":
+        return str(synopsis_fields.get("obstacle") or "").strip()
+    if role in {"diagnosis", "insert"}:
+        return str(synopsis_fields.get("turn") or synopsis_fields.get("obstacle") or "").strip()
+    if role == "climax":
+        return str(synopsis_fields.get("turn") or synopsis_fields.get("ending") or "").strip()
+    if role in {"aftermath", "win"}:
+        parts = [synopsis_fields.get("ending", ""), synopsis_fields.get("meaning", "")]
+        return " ".join(p.strip() for p in parts if isinstance(p, str) and p.strip())
+    return ""
+
+
 class LLMDialogueWriter:
     """Cached model dialogue, constrained to the cast and to one arc role at a time."""
 
@@ -283,6 +320,7 @@ class LLMDialogueWriter:
         #: "notes": {panel_key: editor note}}. None keeps the M1 per-panel prompt.
         self.story = dict(story) if story else None
         self.jargon_dropped = 0
+        self.jargon_panels: dict[str, list[str]] = {}
 
     #: V6 (25/10/26): story mode writes the script in scenes of a few panels at a time,
     #: so panels connect, facts are not repeated and every character gets a voice.
@@ -322,6 +360,7 @@ class LLMDialogueWriter:
         story = self.story or {}
         voices = story.get("voices", {})
         notes = story.get("notes", {})
+        synopsis_fields = story.get("synopsis_fields") or {}
         out: dict[str, dict[str, Any]] = {}
         so_far: list[str] = []
         indexed = list(enumerate(panels, start=1))
@@ -332,19 +371,29 @@ class LLMDialogueWriter:
                 # Character names from the planner (who appears in this thread's evidence). The
                 # writer's own cast list holds profile ids, so it must not filter these.
                 speakers = list(dict.fromkeys(panel.get("speakers") or panel.get("actors") or self.cast))
-                item = {
-                    "key": panel.get("key", panel["role"]),
+                key_str = str(panel.get("key", panel["role"]))
+                item: dict[str, Any] = {
+                    "key": key_str,
                     "job": story.get("jobs", {}).get(panel["role"], ""),
                     "facts": panel.get("fact_sentence", ""),
-                    "evidence": str(panel.get("evidence", ""))[:700],
+                    "evidence": _compact_evidence(str(panel.get("evidence", "")), head=340, tail=440),
                     "speakers": speakers,
                 }
+                story_beat = _story_beat_for_role(str(panel["role"]), synopsis_fields)
+                if story_beat:
+                    item["story_beat"] = story_beat
                 if panel.get("real_lines"):
                     item["real_lines"] = [
                         {"speaker": row["speaker"], "text": row["text"]} for row in panel["real_lines"]
                     ]
-                if notes.get(f"p{position}"):
-                    item["editor_note"] = notes[f"p{position}"]
+                note = (
+                    notes.get(key_str)
+                    or notes.get(f"p{position}")
+                    or notes.get(str(position))
+                    or notes.get(str(panel["role"]))
+                )
+                if note:
+                    item["editor_note"] = note
                 items.append(item)
             cast_here = sorted({s for item in items for s in item["speakers"]})
             payload = {
@@ -371,17 +420,30 @@ class LLMDialogueWriter:
                 rows = []
             by_key = {str(row.get("key")): row for row in rows if isinstance(row, Mapping)}
             for item in items:
-                row = by_key.get(str(item["key"]), {})
+                key_str = str(item["key"])
+                row = by_key.get(key_str, {})
                 try:
                     caption, lines = self._validate(row, allowed=item["speakers"]) if row else ("", [])
                 except ValueError:
                     caption, lines = "", []
-                if caption and jargon_problem(caption):
+                cap_jargon = jargon_problem(caption) if caption else ""
+                if cap_jargon:
                     caption = ""
                     self.jargon_dropped += 1
-                kept = [line for line in lines if not jargon_problem(line[1])]
-                self.jargon_dropped += len(lines) - len(kept)
-                out[str(item["key"])] = {"caption": caption, "lines": kept}
+                    self.jargon_panels.setdefault(key_str, []).append(
+                        f"caption had {cap_jargon} — rewrite in plain English"
+                    )
+                kept: list[list[str]] = []
+                for line in lines:
+                    line_jargon = jargon_problem(line[1])
+                    if line_jargon:
+                        self.jargon_dropped += 1
+                        self.jargon_panels.setdefault(key_str, []).append(
+                            f"line had {line_jargon} — rewrite in plain English"
+                        )
+                    else:
+                        kept.append(line)
+                out[key_str] = {"caption": caption, "lines": kept}
                 said = " / ".join(([caption] if caption else []) + [f"{s}: {t}" for s, t in kept])
                 if said:
                     so_far.append(said)
@@ -505,7 +567,6 @@ def compose_caption_first(beat: Beat | None) -> str:
     """A last-resort caption from the beat's own type, never a dump."""
     if beat is None:
         return ""
-    action = beat.type.replace("-", " ").replace("_", " ")
     return ""
 
 
@@ -559,6 +620,8 @@ def support_events(
     own_ids: Sequence[str],
     line_pool: Mapping[str, str],
     order: Sequence[str],
+    *,
+    concept_mappings: Sequence[Mapping[str, str]] = (),
 ) -> tuple[list[str], str]:
     """The events that state what a line says, and their evidence blocks.
 
@@ -592,7 +655,7 @@ def support_events(
     """
     from canon.grounding import figures_in
 
-    terms = _support_terms(text)
+    terms = _support_terms(text, concept_mappings=concept_mappings)
     line_figures = set(figures_in(text))
     line_shapes = {_figure_shape(f) for f in line_figures} - {""}
 
@@ -607,15 +670,22 @@ def support_events(
         figures = set(figures_in(line_pool.get(event_id, "")))
         return not (figures & line_figures) and bool({_figure_shape(f) for f in figures} & line_shapes)
 
-    whole = {e: len(terms & _support_terms(line_pool.get(e, ""))) for e in line_pool}
+    pool_terms = {
+        e: _support_terms(line_pool.get(e, ""), concept_mappings=concept_mappings)
+        for e in line_pool
+    }
+    whole = {e: len(terms & pool_terms[e]) for e in line_pool}
     passage = {
-        e: max((len(terms & _support_terms(p)) for p in _passages(line_pool.get(e, ""))), default=0)
+        e: max(
+            (len(terms & _support_terms(p, concept_mappings=concept_mappings)) for p in _passages(line_pool.get(e, ""))),
+            default=0,
+        )
         for e in line_pool
     }
     # Figures and number words are the most distinctive things a line says ("1,379",
     # "twelve", "11:01"); the event that carries them is first in line to state it.
     marked = {t for t in terms if t.startswith("#")}
-    distinct = {e: len(marked & _support_terms(line_pool.get(e, ""))) for e in line_pool}
+    distinct = {e: len(marked & pool_terms[e]) for e in line_pool}
     position = {e: index for index, e in enumerate(order)}
     best = max(whole.values(), default=0)
     # An event sharing only a stray word does not state the line: keep events whose
@@ -631,10 +701,10 @@ def support_events(
             key=lambda e: (-distinct[e], -passage[e], -whole[e], position.get(e, len(position))),
         )
         chosen.append(first)
-        covered |= terms & _support_terms(line_pool[first])
+        covered |= terms & pool_terms[first]
     while len(chosen) < 3:
         rest = [e for e in eligible if e not in chosen]
-        gains = {e: len((terms - covered) & _support_terms(line_pool[e])) for e in rest}
+        gains = {e: len((terms - covered) & pool_terms[e]) for e in rest}
         # A further citation must back a clause, not a stray word: at least two of the
         # line's words no earlier citation covers (one shared "checks" let another run's
         # figures in).
@@ -646,7 +716,7 @@ def support_events(
             key=lambda e: (-gains[e], -passage[e], -whole[e], e not in own, position.get(e, len(position))),
         )
         chosen.append(pick)
-        covered |= terms & _support_terms(line_pool[pick])
+        covered |= terms & pool_terms[pick]
     for e in own_ids:
         # The panel's own event joins as context only if it clears the same bar and, for a
         # line with figures, carries one of them.
@@ -697,21 +767,26 @@ def _support_stem(word: str) -> str:
 _FIELD_LINE = re.compile(r"(?m)^[a-z][a-z0-9_]*: .*$")
 
 
-def _support_terms(text: str) -> set[str]:
-    """Content stems plus canonical figures and number words (marked with ``#``)."""
-    from canon.grounding import _NUMBER_WORD_RE, content_terms, figures_in
+def _support_terms(
+    text: str,
+    *,
+    concept_mappings: Sequence[Mapping[str, str]] = (),
+) -> set[str]:
+    """Content stems plus canonical figures, number words, and plain<->jargon concept tags."""
+    from canon.grounding import _NUMBER_WORD_RE, concept_group_tags, content_terms, figures_in
 
-    text = _FIELD_LINE.sub("", str(text or ""))
+    cleaned = _FIELD_LINE.sub("", str(text or ""))
     stems: set[str] = set()
-    for term in content_terms(text, allow=()):
+    for term in content_terms(cleaned, allow=()):
         # Paths and file names ("VERIFY-BLOCKER.md") count by their parts as well.
         for part in re.split(r"[-_./`]+", term):
             if len(part) >= 4:
                 stems.add(_support_stem(part))
         stems.add(_support_stem(term))
-    marked = {f"#{figure}" for figure in figures_in(text)}
-    marked |= {f"#{m.group(0).lower()}" for m in _NUMBER_WORD_RE.finditer(text)}
-    return stems | marked
+    marked = {f"#{figure}" for figure in figures_in(cleaned)}
+    marked |= {f"#{m.group(0).lower()}" for m in _NUMBER_WORD_RE.finditer(cleaned)}
+    tags = concept_group_tags(cleaned, mappings=concept_mappings)
+    return stems | marked | tags
 
 
 def _passages(text: str) -> list[str]:
@@ -825,7 +900,6 @@ def _ending_supported(
         + [panel_evidence]
     )
     shown_words = _content_words(shown)
-    shown_low = shown.lower()
     for unit in units:
         numbers = {token for token in unit.split() if any(ch.isdigit() for ch in token)}
         if numbers and any(number.strip(".,;:") in shown for number in numbers):
@@ -1043,7 +1117,6 @@ def plan_episode(
         raise ValueError("arc has no roles to plan from")
 
     evidence_map = evidence or {}
-    structured = structured_captions or {}
 
     # R3-F3: a panel is anchored on a beat that carries gated text in the brief. A beat
     # made of status churn has nothing true to say, so it is skipped rather than filled
@@ -1158,7 +1231,7 @@ def plan_episode(
                 # thread has no unused fact left, the panel's own gated evidence is the
                 # source - otherwise the writer starves on exactly the later panels.
                 "fact_sentence": fact_sentence
-                or " ".join(str(_evidence_for(beat)).split())[:220],
+                or _compact_evidence(" ".join(str(_evidence_for(beat)).split()), head=110, tail=110),
                 "facts_only": bool(facts),
                 "owner_texts": tuple(owner_texts),
                 "actors": [],
@@ -1193,7 +1266,7 @@ def plan_episode(
                     # the writer had no facts and no evidence, so it (rightly) wrote nothing.
                     "evidence": _evidence_for(beat),
                     "fact_sentence": facts_for("insert")
-                    or " ".join(str(_evidence_for(beat)).split())[:220],
+                    or _compact_evidence(" ".join(str(_evidence_for(beat)).split()), head=110, tail=110),
                     "facts_only": bool(facts),
                     "owner_texts": tuple(owner_texts),
                     "actors": [],
@@ -1501,6 +1574,7 @@ def plan_episode(
         cliffhanger=cliffhanger,
         citation_pool=dict(line_pool),
         caption_pool_ids=tuple(episode_pool),
+        caption_cast_stop=tuple(sorted(cast_stop_words)),
         frame=dict(frame or {}),
         arc_type=str(getattr(arc, "type", "") or ""),
     )

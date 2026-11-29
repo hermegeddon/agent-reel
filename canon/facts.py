@@ -112,12 +112,20 @@ _DANGLING = {
 
 #: Internal identifiers (a session key, a store id) are not story material.
 _INTERNAL_ID = re.compile(r"\b(?:local|session|ev|thr)[-_][0-9a-f]{8,}\b", re.IGNORECASE)
+_TABLE_RULE = re.compile(r"^[\s|:\-]+$")
+_PREAMBLE_OPENER = re.compile(
+    r"^(?:still\s+\w+ing|let(?:'s|\s+me)\b|now\s+\w+ing|checking\b|looking\s+at\b|"
+    r"working\s+on\b|going\s+to\b)",
+    re.IGNORECASE,
+)
+_TURN_SIGNAL = re.compile(
+    r"\b(?:fail|failed|broke|broken|bug|leak|fix|fixed|pass|passed|found|"
+    r"root\s+cause|blocked|refused|resolved|shipped|error)\w*\b",
+    re.IGNORECASE,
+)
 
 
-def _first_clause(text: str, limit: int) -> str:
-    clean = _INTERNAL_ID.sub("a session", " ".join((text or "").split()))
-    clause = _BOUNDARY.split(clean, maxsplit=1)[0]
-    clause = clause.strip(" ,:-\u2014")
+def _trim_words(clause: str, limit: int) -> str:
     words = clause.split()
     if len(words) > limit:
         words = words[:limit]
@@ -126,8 +134,43 @@ def _first_clause(text: str, limit: int) -> str:
     return " ".join(words).rstrip(" ,:;\u2014-")
 
 
+def _first_clause(text: str, limit: int) -> str:
+    clean = _INTERNAL_ID.sub("a session", " ".join((text or "").split()))
+    clause = _BOUNDARY.split(clean, maxsplit=1)[0]
+    return _trim_words(clause.strip(" ,:-\u2014"), limit)
+
+
+def _best_clause(text: str, limit: int) -> str:
+    """Pick the most informative clause of a turn (preferring figures/results over preamble)."""
+    clean = _INTERNAL_ID.sub("a session", " ".join((text or "").split()))
+    usable = [
+        clause
+        for clause in _clauses(clean)
+        if not _TABLE_RULE.match(clause) and len(re.findall(r"[A-Za-z]+", clause)) >= 2
+    ]
+    if len(usable) <= 1:
+        return _first_clause(text, limit)
+    best_score = -100
+    best_clause = usable[0]
+    for clause in usable:
+        score = 0
+        if _NUMBER.search(clause):
+            score += 3
+        if _TURN_SIGNAL.search(clause):
+            score += 2
+        if _PREAMBLE_OPENER.match(clause):
+            score -= 2
+        if len(clause.split()) < 4:
+            score -= 1
+        if score > best_score:
+            best_score = score
+            best_clause = clause
+    return _trim_words(best_clause.strip(" ,:-\u2014"), limit)
+
+
 def _clauses(text: str) -> list[str]:
-    parts = _BOUNDARY.split(" ".join((text or "").split()))
+    normalized = re.sub(r"[ \t\r]+", " ", text or "")
+    parts = _BOUNDARY.split(normalized)
     return [part.strip(" ,:-\u2014") for part in parts if part.strip()]
 
 
@@ -219,7 +262,7 @@ def build_facts(
         text = getattr(turn, "text", "") or text_of(event_id)
         if event is None or not text:
             continue
-        turn_object = _first_clause(text, MAX_OBJECT_WORDS)
+        turn_object = _best_clause(text, MAX_OBJECT_WORDS)
         if turn_object and turn_object == goal_object:
             continue
         facts.append(
@@ -251,8 +294,10 @@ def build_facts(
         else "The agent"
     )
     for clause in _clauses(outcome):
+        if _TABLE_RULE.match(clause):
+            continue
         short = _first_clause(clause, MAX_RESULT_WORDS)
-        if not short:
+        if not short or not re.search(r"[A-Za-z]", short):
             continue
         facts.append(
             Fact(

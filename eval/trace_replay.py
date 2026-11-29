@@ -44,12 +44,13 @@ def replay(trace: dict[str, Any]) -> dict[str, Any]:
         for index, fact in enumerate(trace.get("facts") or [])
     ]
     caption_pool = {event_id: pool.get(event_id, "") for event_id in archive.get("caption_pool_ids") or []}
+    cast_stop = archive.get("cast_stop")
     rows: list[dict[str, Any]] = []
     for panel in trace.get("panels") or []:
         own = list(panel.get("own_event_ids") or [])
         caption = str(panel.get("caption") or "")
         if caption:
-            got = list(caption_citation(caption, own, caption_pool, facts))
+            got = list(caption_citation(caption, own, caption_pool, facts, cast_stop=cast_stop))
             rows.append({
                 "panel": panel["id"], "kind": "caption", "text": caption,
                 "cited": panel.get("caption_source_event_ids"), "replayed": got,

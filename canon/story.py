@@ -124,7 +124,7 @@ SYNOPSIS_PROMPT = (
     "like, why it mattered. You may NOT add anything that happened: no new event, cause, "
     "outcome, number, name, time or place; every event must be in the facts. "
     + AUDIENCE_RULE
-    + " Answer JSON only: {\"title\": \"a punchy comic title, at most 6 words\", \"logline\": \"one sentence\", \"want\": \"...\", \"stakes\": \"...\", "
+    + " Answer JSON only: {\"title\": \"a punchy sentence-case comic title, at most 6 words (capitalise only the first word and real names in the facts)\", \"logline\": \"one sentence\", \"want\": \"...\", \"stakes\": \"...\", "
     "\"obstacle\": \"...\", \"turn\": \"...\", \"ending\": \"...\", \"meaning\": \"...\", "
     "\"hook\": \"the single most gripping moment, line or question of the story, to open on\"}. "
     "Each value is one short sentence, or empty if the facts do not support it."
@@ -176,12 +176,79 @@ class Synopsis:
     fields: dict[str, str] = field(default_factory=dict)
     refused: dict[str, str] = field(default_factory=dict)
     source: str = "none"  # model | none
+    panel_anchors: dict[str, str] = field(default_factory=dict)
 
     def text(self) -> str:
         return " ".join(self.fields.get(name, "") for name in STORY_FIELDS if self.fields.get(name))
 
     def as_dict(self) -> dict[str, Any]:
-        return {"fields": dict(self.fields), "refused": dict(self.refused), "source": self.source}
+        payload: dict[str, Any] = {
+            "fields": dict(self.fields),
+            "refused": dict(self.refused),
+            "source": self.source,
+        }
+        if self.panel_anchors:
+            payload["panel_anchors"] = dict(self.panel_anchors)
+        return payload
+
+
+def _sentence_case_title(title: str, evidence: str) -> str:
+    """Lowercase non-initial title-cased words unless they are acronyms or backed names."""
+    tokens = title.split()
+    if len(tokens) <= 1:
+        return title
+    ev = evidence or ""
+    out = [tokens[0]]
+    for token in tokens[1:]:
+        bare = token.strip(".,;:!?\"'()[]{}-\u2014")
+        if (
+            bare
+            and bare[0].isupper()
+            and not (len(bare) >= 2 and bare.isupper())
+            and not re.search(rf"\b{re.escape(bare)}\b", ev)
+        ):
+            out.append(token.lower())
+        else:
+            out.append(token)
+    return " ".join(out)
+
+
+def _validate_panel_anchors(
+    raw: Any,
+    shortlist: Sequence[Mapping[str, Any]],
+    target_roles: Sequence[str],
+) -> dict[str, str]:
+    """Validate chronologically ordered distinct panel_anchors chosen from ``shortlist``."""
+    if not isinstance(raw, Mapping) or not shortlist or not target_roles:
+        return {}
+    order_by_id = {
+        str(item["event_id"]): idx
+        for idx, item in enumerate(shortlist)
+        if isinstance(item, Mapping) and item.get("event_id")
+    }
+    if not order_by_id:
+        return {}
+    chosen: dict[str, str] = {}
+    used_ids: set[str] = set()
+    prev_pos = -1
+    for role in target_roles:
+        raw_id = str(raw.get(role) or "").strip()
+        if not raw_id or raw_id not in order_by_id or raw_id in used_ids:
+            continue
+        pos = order_by_id[raw_id]
+        if pos <= prev_pos:
+            return {}
+        chosen[role] = raw_id
+        used_ids.add(raw_id)
+        prev_pos = pos
+    if len(shortlist) >= len(target_roles):
+        return chosen if len(chosen) == len(target_roles) else {}
+    min_needed = min(3, len(target_roles))
+    if len(chosen) < min_needed:
+        return {}
+    if target_roles[0] not in chosen or target_roles[-1] not in chosen:
+        return {}
+    return chosen
 
 
 def write_synopsis(
@@ -192,6 +259,8 @@ def write_synopsis(
     brief_text: str,
     gate: Any = None,
     layer: str = NARRATION_LAYER,
+    shortlist: Sequence[Mapping[str, Any]] = (),
+    target_roles: Sequence[str] = (),
 ) -> Synopsis:
     """A plain-English telling of the episode; every sentence checked against the facts.
 
@@ -202,17 +271,37 @@ def write_synopsis(
     if complete_json is None:
         return synopsis
     evidence = f"{facts_text}\n\n{brief_text}".strip()
+    prompt = SYNOPSIS_PROMPT
+    payload: dict[str, Any] = {
+        "title": title,
+        "facts": facts_text[:3500],
+        "brief": brief_text[:2500],
+    }
+    schema_hint: dict[str, Any] = {name: "string" for name in SYNOPSIS_FIELDS}
+    if shortlist and target_roles:
+        prompt += (
+            " Also choose panel_anchors: map each role in target_roles to one distinct event_id "
+            "from shortlist in strictly chronological order (earlier shortlist items for earlier "
+            "roles, outcome turn for win/climax)."
+        )
+        payload["shortlist"] = [dict(item) for item in shortlist]
+        payload["target_roles"] = list(target_roles)
+        schema_hint["panel_anchors"] = {role: "event_id" for role in target_roles}
     try:
         answer = complete_json(
-            prompt=SYNOPSIS_PROMPT,
-            payload={"title": title, "facts": facts_text[:3500], "brief": brief_text[:2500]},
-            schema_hint={name: "string" for name in SYNOPSIS_FIELDS},
+            prompt=prompt,
+            payload=payload,
+            schema_hint=schema_hint,
             stage="story.synopsis",
         )
     except Exception:  # noqa: BLE001 - no synopsis means the old per-panel path
         return synopsis
     synopsis.source = "model"
     _accept(synopsis, answer, SYNOPSIS_FIELDS, evidence, gate, layer)
+    if shortlist and target_roles and isinstance(answer, Mapping):
+        synopsis.panel_anchors = _validate_panel_anchors(
+            answer.get("panel_anchors"), shortlist, target_roles
+        )
     if synopsis.refused:
         # One repair pass: the writer sees why each refused sentence failed.
         retry = dict(synopsis.refused)
@@ -250,6 +339,13 @@ def _accept(
             continue
         if gate is not None:
             verdict = gate.check(sentence, evidence, layer=layer)
+            if not verdict.supported and name == "title" and "unbacked name:" in verdict.reason:
+                normalized = _sentence_case_title(sentence, evidence)
+                if normalized != sentence:
+                    rechecked = gate.check(normalized, evidence, layer=layer)
+                    if rechecked.supported:
+                        sentence = normalized
+                        verdict = rechecked
             if not verdict.supported:
                 synopsis.refused[name] = verdict.reason
                 continue

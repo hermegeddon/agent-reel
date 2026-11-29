@@ -40,7 +40,8 @@ _SECOND_PERSON = re.compile(r"\b(you|your|we|let's|lets|us|our)\b", re.IGNORECAS
 _STANCE = re.compile(
     r"\b(why|how bad|not again|finally|stop|wait|seriously|really|never|always|prove|wrong|"
     r"broken|please|sorry|thanks|brilliant|great|terrible|awful|hate|love|worry|worried|"
-    r"surprised|obviously|actually|honestly|fine|enough|again|still|already|nothing|everything)\b",
+    r"surprised|obviously|actually|honestly|fine|enough|again|still|already|nothing|everything|"
+    r"but|yet|except|zero|none|twice|lying|lied|hang on|bit early|touch nothing)\b",
     re.IGNORECASE,
 )
 #: Assistant filler and tool narration: never a good line.
@@ -49,11 +50,15 @@ _FILLER_OPENER = re.compile(
     r"great,? (so|i)|next,? i|first,? i|done\b|got it\b|understood\b|summary\b|note:)",
     re.IGNORECASE,
 )
+_INLINE_EMPHASIS_BACKTICK = re.compile(
+    r"`([A-Za-z][A-Za-z'\-]*(?:\s+[A-Za-z][A-Za-z'\-]*){0,2})`"
+)
 
 
 def _clean(text: str) -> str:
     text = _FENCE.sub(" ", text or "")
-    return text
+    # Unwrap markdown emphasis backticks around ordinary words, leaving code/paths intact.
+    return _INLINE_EMPHASIS_BACKTICK.sub(r"\1", text)
 
 
 def sentences(text: str) -> list[str]:

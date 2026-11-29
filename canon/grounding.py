@@ -532,6 +532,50 @@ class ClaimVerdict:
         }
 
 
+#: Engineering jargon <-> plain-English equivalence groups for meaning-mode grounding
+#: and citation support. Excludes broad generic words ("test", "check", "slow") so
+#: general overlap ranking stays unambiguous.
+ENGINEERING_CONCEPT_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
+    ("database", frozenset({"sqlite", "postgres", "postgresql", "database", "databases", "db", "schema", "wal"})),
+    ("save", frozenset({"commit", "committed", "commits", "save", "saved", "saving"})),
+    ("folder", frozenset({"repo", "repository", "worktree", "branch", "branches", "folder", "folders", "directory", "copy"})),
+    ("update", frozenset({"patch", "patched", "diff", "rebase", "merge", "merged", "update", "updated"})),
+    ("machine", frozenset({"vm", "guest", "container", "docker", "wsl", "machine", "machines"})),
+    ("package", frozenset({"dll", "wheel", "bundle", "artifact", "package", "packages", "delivery", "software"})),
+    ("config", frozenset({"yaml", "toml", "json", "config", "configuration", "setup", "settings", "instructions"})),
+    ("auth", frozenset({"oauth", "token", "tokens", "credential", "credentials", "login", "account", "signin"})),
+    ("stall", frozenset({"timeout", "timed", "latency", "deadlock", "stall", "stalled", "hung"})),
+)
+_CONCEPT_FIELD_LINE = re.compile(r"(?m)^[a-z][a-z0-9_]*: .*$")
+
+
+def concept_group_tags(
+    text: str,
+    *,
+    mappings: Sequence[Mapping[str, str]] = (),
+) -> set[str]:
+    """Canonical concept tags (``@cg:<group>``, ``@cm:<idx>``) present in ``text``."""
+    cleaned = _CONCEPT_FIELD_LINE.sub("", str(text or ""))
+    tokens = set(re.findall(r"[a-z0-9]+", cleaned.lower()))
+    if not tokens:
+        return set()
+    tags: set[str] = {
+        f"@cg:{name}" for name, words in ENGINEERING_CONCEPT_GROUPS if tokens & words
+    }
+    for idx, mapping in enumerate(mappings or ()):
+        if not isinstance(mapping, Mapping):
+            continue
+        blob = " ".join(
+            str(mapping.get(field_name) or "") for field_name in ("source", "plain", "metaphor")
+        )
+        m_tokens = {
+            tok for tok in re.findall(r"[a-z0-9]+", blob.lower()) if len(tok) >= 3 and tok not in STOPWORDS
+        }
+        if m_tokens and (tokens & m_tokens):
+            tags.add(f"@cm:{idx}")
+    return tags
+
+
 class ClaimGate:
     """Two-layer grounding: captions strict, dialogue claim-checked."""
 
@@ -612,11 +656,15 @@ class ClaimGate:
         cast: Iterable[str] = (),
         max_quote_words: int = 12,
         meaning: bool = False,
+        concept_mappings: Sequence[Mapping[str, str]] = (),
     ) -> None:
         self.llm = llm
         #: V7: judge captions and lines on meaning (plain-English retelling allowed).
         self.meaning = meaning
         self.allow = tuple(allow)
+        self.concept_mappings: tuple[dict[str, str], ...] = tuple(
+            dict(m) for m in concept_mappings if isinstance(m, Mapping)
+        )
         #: Character names. They are legal vocabulary (allow), but a caption that names
         #: one is claiming that person was involved, so the name must be in the cited
         #: evidence (r10b / QAR10-01).
@@ -650,15 +698,19 @@ class ClaimGate:
         if layer == "dialogue" and self.meaning:
             # t_6950a3d0 (Quan): meaning mode drops the vocabulary floor, so a statement
             # whose cited evidence says nothing it says reached a lenient judge and was
-            # accepted. A statement now needs at least one shared content word with its
-            # cited events before the model is asked; questions and reactions do not.
+            # accepted. A statement now needs at least one shared content word or shared
+            # plain<->jargon concept tag with its cited events before the model is asked.
             mine = statement_content_terms(line, allow=self.allow)
             if len(mine) >= 2:
                 shared = set(mine) & set(content_terms(evidence_text or "", allow=self.allow))
                 if not shared:
-                    return ClaimVerdict(
-                        False, "no cited evidence states this (no shared content word)", report
-                    )
+                    shared_concepts = concept_group_tags(
+                        line, mappings=self.concept_mappings
+                    ) & concept_group_tags(evidence_text or "", mappings=self.concept_mappings)
+                    if not shared_concepts:
+                        return ClaimVerdict(
+                            False, "no cited evidence states this (no shared content word)", report
+                        )
 
         terms = None
         if layer == "caption":
