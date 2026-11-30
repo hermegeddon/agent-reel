@@ -45,6 +45,8 @@ def display_text(text: str) -> str:
 
 
 def register_render_cli(subs: Any) -> None:
+    from adapters.hermes.weekly_cli import add_writer_route_args
+
     render = subs.add_parser("render", help="Render a planned episode into lettered comic files")
     render.add_argument("--plan-dir", required=True, help="the --data-dir of a `hermes reel plan` run")
     render.add_argument("--episode", type=int, default=1)
@@ -76,6 +78,7 @@ def register_render_cli(subs: Any) -> None:
     render.add_argument("--model", default="", help="model for the source (default: the source's default)")
     render.add_argument("--workflow", default="", help="ComfyUI: workflow name in assets/workflows or a file path")
     render.add_argument("--comfyui-url", default="", help="ComfyUI server (default http://127.0.0.1:8188)")
+    add_writer_route_args(render)
 
     book = subs.add_parser("book", help="Collect a month's rendered episodes into one comic-book PDF")
     book.add_argument("--month", default="", help="YYYY-MM (default: this month)")
@@ -709,7 +712,13 @@ def render_command(args: argparse.Namespace, *, ctx: Any, default_dir: Callable[
     settings = load_settings(root)
     source = getattr(args, "source", "") or settings.get("source", "host")
     model = getattr(args, "model", "") or (settings.get("model", "") if source == settings.get("source") else "")
+    from adapters.hermes.weekly_cli import resolve_cli_writer
     from canon.providers import make_generator
+
+    director_llm, writer_err = resolve_cli_writer(args, ctx=ctx)
+    if writer_err is not None:
+        print(writer_err)
+        return 2
 
     try:
         generator = make_generator(
@@ -734,12 +743,11 @@ def render_command(args: argparse.Namespace, *, ctx: Any, default_dir: Callable[
         from canon.director import direct
 
         story_text = _story_text(plan_dir, args.episode, ir)
-        llm = getattr(ctx, "llm", None)
         complete_json = None
-        if llm is not None:
+        if director_llm is not None:
             from adapters.hermes.plugin_llm import PluginLLMClient
 
-            complete_json = PluginLLMClient(llm).complete_json
+            complete_json = PluginLLMClient(director_llm).complete_json
         tone_hint = ""
         motifs: list[str] = []
         for item in (ir.get("concept_mappings") or []):

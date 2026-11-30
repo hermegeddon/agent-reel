@@ -52,6 +52,50 @@ _EXIT_BY_PHASE = {
 }
 
 
+def add_writer_route_args(parser: argparse.ArgumentParser) -> None:
+    """Register optional strict writer-route flags for CLI commands."""
+    parser.add_argument(
+        "--writer-provider",
+        default="",
+        help="pin strict writer provider (requires --writer-model)",
+    )
+    parser.add_argument(
+        "--writer-model",
+        default="",
+        help="pin strict writer model (requires --writer-provider)",
+    )
+    parser.add_argument(
+        "--writer-reasoning-effort",
+        default="",
+        help="strict writer reasoning effort (e.g. high for openai-codex/gpt-6.2-astra)",
+    )
+
+
+def resolve_cli_writer(args: argparse.Namespace, *, ctx: Any) -> tuple[Any | None, str | None]:
+    """Resolve optional strict writer flags against ``ctx.llm``, failing closed on invalid pins."""
+    provider = str(getattr(args, "writer_provider", "") or "").strip()
+    model = str(getattr(args, "writer_model", "") or "").strip()
+    effort = str(getattr(args, "writer_reasoning_effort", "") or "").strip() or None
+    raw_llm = getattr(ctx, "llm", None) if ctx is not None else None
+    if not provider and not model and effort is None:
+        return raw_llm, None
+    if not provider or not model:
+        return None, "both --writer-provider and --writer-model are required when pinning a writer route"
+    if raw_llm is None:
+        return None, "ctx.llm is unavailable in this process"
+    writer = _resolve_writer(
+        ctx=ctx,
+        writer_provider=provider,
+        writer_model=model,
+        writer_reasoning_effort=effort,
+        _inert_writer=None,
+    )
+    if writer is None:
+        detail = f"{provider}/{model}" + (f" ({effort})" if effort else "")
+        return None, f"strict writer route unavailable or unqualified: {detail}"
+    return writer, None
+
+
 def register_weekly_cli(subs: Any) -> None:
     weekly = subs.add_parser("weekly", help="Run one explicitly approved weekly occurrence locally")
     for name in (

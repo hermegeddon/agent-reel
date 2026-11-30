@@ -133,7 +133,12 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
         _import_repo()
         from adapters.hermes.render_cli import register_render_cli
     register_render_cli(subs)
-    from adapters.hermes.weekly_cli import register_weekly_cli
+    try:
+        from adapters.hermes.weekly_cli import add_writer_route_args, register_weekly_cli
+    except ImportError:
+        _import_repo()
+        from adapters.hermes.weekly_cli import add_writer_route_args, register_weekly_cli
+    add_writer_route_args(plan)
     register_weekly_cli(subs)
     subparser.set_defaults(func=reel_command)
 
@@ -297,6 +302,12 @@ def reel_command(args: argparse.Namespace, *, ctx: Any = None) -> int:
         from adapters.hermes.pipeline import PipelineConfig, run_pipeline
 
     from adapters.hermes.plugin_llm import PluginLLMClient
+    from adapters.hermes.weekly_cli import resolve_cli_writer
+
+    writer_llm, writer_err = resolve_cli_writer(args, ctx=ctx)
+    if writer_err is not None:
+        print(writer_err)
+        return 2
 
     data_dir = Path(args.data_dir).expanduser() if args.data_dir else _default_data_dir()
     assets_dir_raw = str(getattr(args, "assets_dir", "") or "").strip()
@@ -324,7 +335,7 @@ def reel_command(args: argparse.Namespace, *, ctx: Any = None) -> int:
         resolved_assets_dir = cast_cfg.assets_dir or data_dir
 
     # V4: a chapter needs about twice the writer calls of a strip per story tried.
-    writer = PluginLLMClient(llm, max_calls=300 if getattr(args, "format", "strip") == "chapter" else 150)
+    writer = PluginLLMClient(writer_llm, max_calls=300 if getattr(args, "format", "strip") == "chapter" else 150)
     # Redaction is deterministic by default (regex + alias book, nothing leaves the
     # machine). The model pass that reads raw name candidates only runs when the operator
     # names the route with --llm-url.
