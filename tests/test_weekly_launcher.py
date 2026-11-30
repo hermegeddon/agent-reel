@@ -230,6 +230,7 @@ def _make_strict_host_llm(harness, recorded_calls, *, error: BaseException | Non
             'model': model,
             'strict_route': strict_route,
             'reasoning_effort': reasoning_effort,
+            'timeout': timeout,
             'task': task,
             'profile': profile,
         }
@@ -338,6 +339,7 @@ def test_strict_host_writer_admits_qualified_routes_end_to_end(
             and c['reasoning_effort'] == effort
             and c['task'] is None
             and c['profile'] is None
+            and c['timeout'] == (30.0 if provider == 'openai-codex' else 120.0)
             for c in recorded
         )
         before = len(recorded), len(harness.image_calls), len(harness.vision_calls)
@@ -521,6 +523,7 @@ def test_weekly_tool_executes_from_trusted_cron_execution_end_to_end(weekly, mon
         and c['model'] == 'gpt-6.2-astra'
         and c['reasoning_effort'] == 'high'
         and c['strict_route'] is True
+        and c['timeout'] == 30.0
         for c in recorded
     )
     status = json.loads((args['root'] / 'weekly-reel/2026-W48/status.json').read_text(encoding='utf-8'))

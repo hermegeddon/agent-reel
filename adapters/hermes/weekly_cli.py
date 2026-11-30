@@ -132,6 +132,9 @@ class StrictHostWriter:
         }
         if self.reasoning_effort is not None:
             call_kwargs["reasoning_effort"] = self.reasoning_effort
+        if self.provider == "openai-codex":
+            # Cover cold SDK startup without reducing the other writers' budgets.
+            call_kwargs["timeout"] = 30.0
         try:
             return self._llm.complete(**call_kwargs)
         except BaseException:
