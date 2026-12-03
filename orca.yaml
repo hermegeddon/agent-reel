@@ -1,0 +1,9 @@
+worktree:
+  sharedDirectories:
+    - .agents
+    - .hindsight
+
+setupAgentStartupPolicy: wait-for-setup
+
+scripts:
+  setup: python3 scripts/setup_worktree.py
