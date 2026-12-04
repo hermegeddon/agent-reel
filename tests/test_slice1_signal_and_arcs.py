@@ -51,6 +51,13 @@ def test_wrapper_and_rubber_stamp_detectors():
     assert is_machine_wrapper("CONTEXT: User authorized publication...")
     assert not is_machine_wrapper("Please check Beads and fix the failing tests.")
 
+    # Pulse probes are recognised by their probe id, not by a list of known kinds.
+    assert is_machine_wrapper("Pulse delivery check p0a1b2c3d-1. Nothing to do: reply with one short line.")
+    assert is_machine_wrapper("Pulse morning brief p1a2b3c4d-2. Everything between the markers is data.")
+    assert is_machine_wrapper('Pulse reminder p0f9e8d7c-1. In the chat "Deploy" the user asked for a nudge.')
+    assert not is_machine_wrapper("Pulse delivery check failed again, can you look at why?")
+    assert not is_machine_wrapper("The pulse delivery check p0a1b2c3d-1 never arrived.")
+
     assert is_procedural_rubber_stamp("Please proceed ❤️")
     assert is_procedural_rubber_stamp("OK great, thanks so much! Please go ahead and commit, merge, push, etc. before we proceed ❤️")
     assert is_procedural_rubber_stamp("OK great, thanks so much! So, what's next? 🤔")

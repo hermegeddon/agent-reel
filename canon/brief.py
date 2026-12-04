@@ -57,6 +57,11 @@ _MACHINE_WRAPPER_PREFIXES = (
     "system:",
 )
 
+#: Every Pulse probe opens "Pulse <kind> p<hex>-<n>." whatever its kind. Matching the
+#: probe id keeps a kind this list has never seen ("delivery check", "morning brief",
+#: "reminder") from reaching the planner as if the user had typed it.
+_PULSE_PROBE_RE = re.compile(r"pulse (?:[a-z-]+ ){1,4}p[0-9a-f]{6,}-\d+\b")
+
 _RUBBER_STAMP_LEAD = (
     r"(?:(?:ok(?:ay)?|alright|cool|nice|great|awesome|sounds good(?: to me)?|"
     r"looks good(?: to me)?|got it|perfect|thanks(?: so much| again)?|thank you(?: so much)?|yes|yeah|yep|sure)"
@@ -359,7 +364,7 @@ def is_machine_wrapper(text: str) -> bool:
     clean = " ".join(str(text or "").split()).lower()
     if not clean:
         return False
-    return clean.startswith(_MACHINE_WRAPPER_PREFIXES)
+    return clean.startswith(_MACHINE_WRAPPER_PREFIXES) or bool(_PULSE_PROBE_RE.match(clean))
 
 
 def is_procedural_rubber_stamp(text: str) -> bool:
