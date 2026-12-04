@@ -148,8 +148,11 @@ def run_weekly(*, root: Path, run_key: str, cast: Path, assets: Path,
     # Stable across weeks, outside every occurrence's evidence directory. Never
     # inherit REEL_STATE_DIR. Refuse redirected job/state paths before any write.
     planner_state = root / JOB / 'planner-state'
+    # The series ledger lives here too, so chapters continue from week to week. Its file
+    # name comes from the cast, hence every ledger already present is checked.
     if any(path.resolve() != path for path in
-           (planner_state, planner_state / 'memory-facts.json', planner_state / 'aliases.json')):
+           (planner_state, planner_state / 'memory-facts.json', planner_state / 'aliases.json')) or any(
+            path.resolve() != path for path in planner_state.glob('series*.json')):
         raise ValueError('weekly-only planner state cannot be redirected')
     from adapters.hermes.snapshot import DEFAULT_STATE_DIR, state_dir
     for foreign in (DEFAULT_STATE_DIR.resolve(), state_dir().resolve()):
@@ -190,7 +193,7 @@ def run_weekly(*, root: Path, run_key: str, cast: Path, assets: Path,
                 rc = invoke(["plan", "--dry-run", "--since", since, "--until", until, "--episodes", "1",
                              "--format", "strip", "--tone", "auto", "--cast-config", str(cast),
                              "--assets-dir", str(assets), "--data-dir", str(run / "plan"),
-                             "--state-dir", str(planner_state)])
+                             "--state-dir", str(planner_state), "--series-dir", str(planner_state)])
             plan_stdout = captured.getvalue()
             (run / "plan.stdout.txt").write_text(plan_stdout, encoding="utf-8")
             state["plan_rc"] = rc

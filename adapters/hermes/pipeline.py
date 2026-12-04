@@ -203,6 +203,10 @@ class PipelineConfig:
     snapshot_root: Path | None = None
     #: Where the private memory snapshot lives. Never the evidence folder (M1-F4).
     state_dir: Path | None = None
+    #: Where the series ledger lives (default: ``data_dir``). A scheduled job that plans
+    #: into a fresh ``data_dir`` every run sets this so chapters, told threads and recent
+    #: looks carry over instead of starting again at chapter 1.
+    series_dir: Path | None = None
     llm: LLMClient | None = None
     #: Opt-in versioned series cast configuration (file path or parsed SeriesCastConfig).
     cast_config: SeriesCastConfig | Path | str | None = None
@@ -685,10 +689,30 @@ def _verify_uncasted_directory_isolation(data_dir: Path) -> None:
             )
 
 
+def _keeps_ledger_elsewhere(data_dir: Path, series_dir: Path | None) -> bool:
+    return series_dir is not None and series_dir.resolve() != data_dir.resolve()
+
+
+def _verify_one_ledger(data_dir: Path, series_dir: Path | None, series_id: str) -> None:
+    """Refuse a second ledger for a series that already keeps one in ``data_dir``.
+
+    Two ledgers for one series would each count chapters and told threads on their own.
+    """
+    if not _keeps_ledger_elsewhere(data_dir, series_dir):
+        return
+    local_ledger = series_file_for(data_dir, series_id)
+    if local_ledger.is_file() and load_series(local_ledger).chapters:
+        raise CastConfigError(
+            f"directory {data_dir} already keeps this series' ledger ({local_ledger.name}); "
+            "drop --series-dir to continue it, or use a fresh --data-dir"
+        )
+
+
 def validate_cast_setup(
     cast_config: SeriesCastConfig | Path | str | None,
     *,
     data_dir: Path,
+    series_dir: Path | None = None,
     assets_dir: Path | None = None,
     builtin_kits_dir: Path | None = None,
     redactor: DeterministicRedactor | None = None,
@@ -697,6 +721,7 @@ def validate_cast_setup(
     """Validate opt-in cast config, kits, display names, and series ledger before any model call."""
     if cast_config is None:
         _verify_uncasted_directory_isolation(data_dir)
+        _verify_one_ledger(data_dir, series_dir, "")
         return None, {}
     if redactor is None:
         rule_set = list(rules_from_snapshot())
@@ -717,7 +742,8 @@ def validate_cast_setup(
         if redactor.findings(name):
             raise CastConfigError(f"configured character name {name!r} triggers redaction rules")
     _verify_cast_directory_isolation(data_dir, cast_cfg.series_id)
-    series_path = series_file_for(data_dir, cast_cfg.series_id)
+    _verify_one_ledger(data_dir, series_dir, cast_cfg.series_id)
+    series_path = series_file_for(series_dir or data_dir, cast_cfg.series_id)
     verify_series_compatibility(
         load_series(series_path),
         series_id=cast_cfg.series_id,
@@ -734,6 +760,7 @@ def _resolve_cast_setup(
     return validate_cast_setup(
         config.cast_config,
         data_dir=config.data_dir,
+        series_dir=config.series_dir,
         assets_dir=config.assets_dir,
         builtin_kits_dir=config.builtin_kits_dir,
         redactor=redactor,
@@ -1397,8 +1424,11 @@ def run_pipeline(
         used_arcs: set[str] = set()
         from canon.ideas import draw as draw_frame, draw_for_story, shortlist_conflicts
 
-        series_path = series_file_for(config.data_dir, cast_cfg.series_id if cast_cfg is not None else "")
+        series_path = series_file_for(
+            config.series_dir or config.data_dir, cast_cfg.series_id if cast_cfg is not None else ""
+        )
         series = load_series(series_path)
+        ledger_is_elsewhere = _keeps_ledger_elsewhere(config.data_dir, config.series_dir)
         existing_ep_nums = (
             _existing_episode_numbers(config.data_dir)
             if (cast_cfg is not None or bool(series.chapters))
@@ -1603,8 +1633,11 @@ def run_pipeline(
             # deterministically from the hero and the chapter number, avoiding recent looks.
             # Advance saved episode numbers monotonically with the series ledger so
             # follow-on runs (including adding co-stars) never overwrite prior plans.
+            # A ledger kept outside this folder counts chapters across many folders, so
+            # file numbers restart here: a fresh folder still gets script-ir-1.json.
             chapter_number = series.next_number
-            min_free = max([chapter_number, *(num + 1 for num in allocated_ep_nums)])
+            first_file_number = 1 if ledger_is_elsewhere else chapter_number
+            min_free = max([first_file_number, *(num + 1 for num in allocated_ep_nums)])
             episode_number = max(config.number + index - 1, min_free)
             frame = draw_frame(effective_hero, chapter_number, avoid=series.avoid())
 
@@ -2172,6 +2205,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--series-dir",
+        default=None,
+        help="where the series ledger lives when each run uses a fresh --data-dir (default: --data-dir)",
+    )
+    parser.add_argument(
         "--episodes",
         type=int,
         default=1,
@@ -2235,6 +2273,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         episodes=max(1, args.episodes),
         writer_llm=writer_llm,
         state_dir=Path(args.state_dir).expanduser() if args.state_dir else None,
+        series_dir=Path(args.series_dir).expanduser() if args.series_dir else None,
         llm=client,
     )
     result = run_pipeline(config)

@@ -1540,3 +1540,112 @@ def test_uncasted_run_refuses_cast_configured_directory(tmp_path, monkeypatch):
     assert (data_dir / "script-ir-1.json").read_bytes() == ir1_bytes
     assert (data_dir / "script-ir.json").read_bytes() == ir_bytes
     assert (data_dir / "series-uncasted-guard.json").read_bytes() == ledger_bytes
+
+
+def _plan_into(tmp_path: Path, folder: str, cast: Path, *, series_dir: Path | None) -> pl.PipelineResult:
+    return pl.run_pipeline(
+        pl.PipelineConfig(
+            data_dir=tmp_path / folder,
+            state_dir=tmp_path / "state",
+            series_dir=series_dir,
+            cast_config=cast,
+            min_strip_panels=4,
+            use_model=True,
+            writer_llm=_RecordingLLM(),
+        )
+    )
+
+
+def _scheduled_series(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """A history holding one finished story, and a cast for a job that plans a folder per run.
+
+    The story is a completed task so its chapter closes: an open thread may be revisited,
+    which would hide whether the ledger refuses a story it has already told.
+    """
+    home = _setup_hermes_home(tmp_path)
+    kconn = _init_kanban_db(home / "kanban.db")
+    kconn.execute(
+        "INSERT INTO tasks (id, title, body, assignee, status, priority, created_by, created_at, started_at, completed_at, result) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("t-day1", "Stabilize queue lock guard", "Stabilize queue lock guard.", "default", "completed", 1,
+         "owner", NOW - 7200, NOW - 7000, NOW - 6000, "Fixed the queue lock cleanly with 18 tests passing."),
+    )
+    for body, created_at in (
+        ("Decided to audit the stalled queue lock timeout.", NOW - 6900),
+        ("Found a blocked lock timeout across worker retries.", NOW - 6800),
+        ("Diagnosed flaky retry failure inside queue worker.", NOW - 6700),
+        ("Approved adding clean retry guard and timeout cap.", NOW - 6600),
+    ):
+        kconn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+            ("t-day1", "default", body, created_at),
+        )
+    kconn.commit()
+    kconn.close()
+    _bind_hermes_env(monkeypatch, home)
+    assets = tmp_path / "assets"
+    _make_kit(assets, "placeholder-lead", "Rowan")
+    cast = _write_cast_config(
+        tmp_path / "cast.json",
+        series_id="daily",
+        assets_dir=str(assets),
+        owner={"name": "Rowan", "kit": "placeholder-lead"},
+        roles={"hermes:default": {"name": "Kensei", "kit": "kensei"}},
+    )
+    return home, cast
+
+
+def test_series_dir_continues_one_ledger_across_fresh_data_dirs(tmp_path, monkeypatch):
+    home, cast = _scheduled_series(tmp_path, monkeypatch)
+    series_dir = tmp_path / "series"
+    ledger = series_dir / "series-daily.json"
+
+    first = _plan_into(tmp_path, "day-1", cast, series_dir=series_dir)
+    assert first.problems == []
+    assert (first.episodes[0]["number"], first.episodes[0]["chapter"]) == (1, 1)
+    assert not (tmp_path / "day-1" / "series-daily.json").exists()
+    told = load_series(ledger).chapters[0]["thread_key"]
+
+    # The next run's window still holds only yesterday's story: nothing new to tell.
+    repeat = _plan_into(tmp_path, "day-2", cast, series_dir=series_dir)
+    assert repeat.episodes == []
+    assert {"key": told, "reason": "the series has already told this thread"} in repeat.skipped_stories
+    assert len(load_series(ledger).chapters) == 1
+
+    _add_session(
+        home / "state.db",
+        session_id="sess-day3",
+        profile_name="default",
+        title="Verify router failover recovery",
+        turns=_default_story_turns("failover"),
+        base_ts=NOW - 3600,
+    )
+    second = _plan_into(tmp_path, "day-3", cast, series_dir=series_dir)
+    assert second.problems == []
+    # The chapter carries on; the file number restarts so `render --episode 1` still finds it.
+    assert (second.episodes[0]["number"], second.episodes[0]["chapter"]) == (1, 2)
+    assert (tmp_path / "day-3" / "script-ir-1.json").is_file()
+    chapters = load_series(ledger).chapters
+    assert [ch["number"] for ch in chapters] == [1, 2]
+    assert chapters[1]["thread_key"] != told
+    assert chapters[1]["frame"]["world"]["key"] != chapters[0]["frame"]["world"]["key"]
+
+
+def test_without_series_dir_each_fresh_data_dir_starts_its_own_ledger(tmp_path, monkeypatch):
+    _home, cast = _scheduled_series(tmp_path, monkeypatch)
+    for folder in ("day-1", "day-2"):
+        result = _plan_into(tmp_path, folder, cast, series_dir=None)
+        assert result.problems == []
+        assert (result.episodes[0]["number"], result.episodes[0]["chapter"]) == (1, 1)
+        assert len(load_series(tmp_path / folder / "series-daily.json").chapters) == 1
+
+
+def test_series_dir_refuses_to_fork_a_ledger_kept_in_the_data_dir(tmp_path, monkeypatch):
+    _home, cast = _scheduled_series(tmp_path, monkeypatch)
+    assert _plan_into(tmp_path, "data", cast, series_dir=None).problems == []
+    with pytest.raises(CastConfigError, match="already keeps this series' ledger"):
+        _plan_into(tmp_path, "data", cast, series_dir=tmp_path / "series")
+    assert not (tmp_path / "series").exists()
+    # Naming the data dir itself is the default spelled out, not a second ledger.
+    _plan_into(tmp_path, "data", cast, series_dir=tmp_path / "data")
+    assert len(load_series(tmp_path / "data" / "series-daily.json").chapters) == 1

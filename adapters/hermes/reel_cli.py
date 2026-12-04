@@ -74,6 +74,9 @@ def register_cli(subparser: argparse.ArgumentParser) -> None:
     )
     plan.add_argument("--data-dir", default="", help="where to write artefacts")
     plan.add_argument("--state-dir", default="", help="private planner state, outside evidence (default unchanged)")
+    plan.add_argument("--series-dir", default="",
+                      help="where the series ledger lives when each run uses a fresh --data-dir, so chapter "
+                           "numbers, told stories and recent looks carry over (default: --data-dir)")
     plan.add_argument(
         "--llm-url",
         default=None,
@@ -310,6 +313,8 @@ def reel_command(args: argparse.Namespace, *, ctx: Any = None) -> int:
         return 2
 
     data_dir = Path(args.data_dir).expanduser() if args.data_dir else _default_data_dir()
+    series_dir_raw = str(getattr(args, "series_dir", "") or "").strip()
+    series_dir: Path | None = Path(series_dir_raw).expanduser() if series_dir_raw else None
     assets_dir_raw = str(getattr(args, "assets_dir", "") or "").strip()
     assets_dir_arg: Path | None = Path(assets_dir_raw).expanduser() if assets_dir_raw else None
     cast_config_raw = str(getattr(args, "cast_config", "") or "").strip()
@@ -324,6 +329,7 @@ def reel_command(args: argparse.Namespace, *, ctx: Any = None) -> int:
         cast_cfg, _kits = validate_cast_setup(
             cast_config_arg,
             data_dir=data_dir,
+            series_dir=series_dir,
             assets_dir=assets_dir_arg,
             builtin_kits_dir=builtin_kits_dir,
         )
@@ -357,6 +363,7 @@ def reel_command(args: argparse.Namespace, *, ctx: Any = None) -> int:
     config = PipelineConfig(
         data_dir=data_dir,
         state_dir=Path(args.state_dir).expanduser() if getattr(args, "state_dir", "") else None,
+        series_dir=series_dir,
         days=args.days,
         since=since,
         until=until,

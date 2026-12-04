@@ -104,7 +104,8 @@ def test_weekly_private_state_is_explicit_and_foreign_bytes_unchanged(weekly, mo
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize('target', ['planner-state', 'memory-facts.json', 'aliases.json', 'job'])
+@pytest.mark.parametrize(
+    'target', ['planner-state', 'memory-facts.json', 'aliases.json', 'series-weekly-synthetic.json', 'job'])
 def test_private_state_aliases_refuse_before_invocation(weekly, target):
     from scripts.weekly_rehearsal import JOB, run_weekly
     args, harness, calls = weekly
@@ -199,6 +200,32 @@ def test_representative_weekly_cli_path(weekly):
     assert run_weekly(**args) == result
     assert (len(harness.llm_calls), len(harness.image_calls)) == before
     assert len(calls) == 2
+
+
+def test_next_week_continues_the_series_ledger(weekly):
+    from datetime import datetime, timezone
+    from canon.series import load as load_series
+    from scripts.weekly_rehearsal import JOB, run_weekly
+
+    args, _harness, calls = weekly
+    assert run_weekly(**args)["phase"] == "complete"
+    _add_hermes_session(args["home"] / "state.db", session_id="weekly-fixture-2", profile="default",
+                        topic="router", base_ts=datetime(2026, 12, 2, 12, tzinfo=timezone.utc).timestamp())
+    next_week = dict(args, run_key="2026-W49", occurrence="2026-12-04T23:00:00+00:00",
+                     since="2026-11-27", until="2026-12-04")
+    assert run_weekly(**next_week)["phase"] == "complete"
+
+    planner_state = args["root"] / JOB / "planner-state"
+    plan_argv = calls[2]
+    assert plan_argv[plan_argv.index("--series-dir") + 1] == str(planner_state.resolve())
+    chapters = load_series(planner_state / "series-weekly-synthetic.json").chapters
+    assert [ch["number"] for ch in chapters] == [1, 2]
+    assert chapters[0]["thread_key"] != chapters[1]["thread_key"]
+    # Each week plans into its own folder, where the fixed `--episode 1` render looks.
+    for week in ("2026-W48", "2026-W49"):
+        plan = args["root"] / JOB / week / "plan"
+        assert (plan / "script-ir-1.json").is_file()
+        assert not list(plan.glob("series*.json"))
 
 
 def test_empty_week_is_no_story_without_render(weekly):

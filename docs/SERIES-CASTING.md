@@ -75,6 +75,18 @@ Once you prepare a kit for another role (for example `harness:claude-code`), you
 - Follow-on runs in the same `--data-dir` allocate episode numbers strictly past both `series.next_number` and every existing `script-ir-<N>.json` file on disk (`script-ir-2.json`, `episode-2-*`, rendered via `--episode 2`), even if an explicit episode number is repeated, so Chapter 1 (`script-ir-1.json`, rendered via `--episode 1`) stays intact with its original `cast_binding`.
 - Recasting an existing character (`name`, `kit`, or lead assignment), removing an already-recorded role, mixing a different `series_id`, or running `plan` without `--cast-config` inside the same `--data-dir` fails preflight cleanly before any LLM call (`exit code 2`) and leaves existing episodes and ledgers intact; always use a **fresh `--data-dir`** (together with a new `series_id`) when recasting, switching series, or running uncasted.
 
+## A series across scheduled runs
+
+The ledger lives in `--data-dir` by default, so a job that plans into a new folder every run (one per day, one per week) starts a new series each time: every run is chapter 1, the idea deck redraws the same look, and a story already told can be told again.
+
+Pass `--series-dir <folder>` to `plan` to keep the ledger somewhere that outlives the run folders:
+
+- Chapter numbers, told stories and recent looks continue from run to run. A run whose window holds only stories the series has already told plans nothing and says why in `skipped_stories`.
+- Episode file numbers restart in each fresh `--data-dir`, so the first episode there is still `script-ir-1.json` and `render --episode 1` finds it. The chapter number is in `metrics.json` (`episodes[].chapter`).
+- One story per session: a long-lived session is told once, then skipped, unless its chapter ended on an open thread.
+- Give each schedule its own `--series-dir`. A weekly job whose window covers the same days as a daily job would otherwise find its stories already told.
+- A `--data-dir` that already holds this series' ledger refuses a different `--series-dir` (`exit code 2`) rather than start a second ledger.
+
 ## Participation, validation timing, and privacy
 
 - **Preflight (`0` LLM calls):** Malformed `cast.json`, duplicate/unsafe display names, missing or draft kits referenced in `cast.json`, symmetric `--data-dir` collisions (casting into an uncasted directory, mixing series IDs, or omitting `--cast-config` inside an already cast-configured directory), and incompatible recasts/removals in `series-<series_id>.json` fail immediately with exit code `2` before any model call.
