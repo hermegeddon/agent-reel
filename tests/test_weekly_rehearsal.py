@@ -192,6 +192,8 @@ def test_representative_weekly_cli_path(weekly):
     sidecar = json.loads((run / "render/sidecar.json").read_text())
     assert sidecar["cast_binding"] == ir["cast_binding"]
     assert set(ir["cast_binding"]["characters"]) == {"Rowan", "Cinder"}
+    assert "flagged" not in sidecar
+    assert "review_flags" not in result
     assert json.loads((run / "status.json").read_text())["phase"] == "complete"
     before = len(harness.llm_calls), len(harness.image_calls)
     assert run_weekly(**args) == result
@@ -421,6 +423,73 @@ def test_failed_render_refuses_retry_even_after_output_was_written(weekly):
     with pytest.raises(ValueError, match="operator reconciliation"):
         run_weekly(**args)
     assert (len(harness.image_calls), len(calls)) == before
+
+
+def _flag_every_panel(harness):
+    """Make the fake vision check report text drawn in the art, as a flagged live render does."""
+    answer = harness.dispatch_tool
+
+    def dispatch(tool_name, payload):
+        reply = json.loads(answer(tool_name, payload))
+        analysis = json.loads(reply["analysis"])
+        if "text_in_image" in analysis:
+            analysis["text_in_image"] = True
+            reply["analysis"] = json.dumps(analysis)
+        return json.dumps(reply)
+
+    harness.dispatch_tool = dispatch
+
+
+def test_flagged_render_is_complete_with_a_review_count(weekly):
+    from scripts.weekly_rehearsal import run_weekly
+
+    args, harness, calls = weekly
+    _flag_every_panel(harness)
+    result = run_weekly(**args)
+    run = args["root"] / "weekly-reel" / args["run_key"]
+    flagged = json.loads((run / "render/sidecar.json").read_text())["flagged"]
+    assert flagged and all(item.endswith("text drawn in the art") for item in flagged)
+    assert result["render_rc"] == 1
+    assert result["phase"] == "complete"
+    assert result["review_flags"] == len(flagged)
+    assert (run / "render/strip.jpg").is_file()
+    before = len(harness.image_calls), len(calls)
+    assert run_weekly(**args) == result
+    assert (len(harness.image_calls), len(calls)) == before
+
+
+@pytest.mark.parametrize("tamper", ["failures", "no_flags", "malformed", "exit_code", "strip"])
+def test_flagged_render_without_a_clean_review_record_stays_render_failed(weekly, tamper):
+    from scripts.weekly_rehearsal import run_weekly
+
+    args, harness, _calls = weekly
+    _flag_every_panel(harness)
+    invoke = args["invoke"]
+    render_dir =args["root"] / "weekly-reel" / args["run_key"] / "render"
+    sidecar_path = render_dir / "sidecar.json"
+
+    def tampered_invoke(argv):
+        rc = invoke(argv)
+        if argv[0] != "render":
+            return rc
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if tamper == "failures":
+            sidecar["render"]["failures"] = ["p1: generator returned no file"]
+        elif tamper == "no_flags":
+            del sidecar["flagged"]
+        if tamper == "malformed":
+            sidecar_path.write_text("{broken json", encoding="utf-8")
+        else:
+            sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+        if tamper == "strip":
+            (render_dir / "strip.jpg").unlink()
+        return 2 if tamper == "exit_code" else rc
+
+    result = run_weekly(**dict(args, invoke=tampered_invoke))
+    assert result["phase"] == "render_failed"
+    assert "review_flags" not in result
+    with pytest.raises(ValueError, match="operator reconciliation"):
+        run_weekly(**args)
 
 
 def test_malformed_cast_refusal_is_not_a_no_story_success(weekly):

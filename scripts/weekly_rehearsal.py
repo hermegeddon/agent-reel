@@ -88,6 +88,25 @@ def _is_structured_no_story(plan_dir: Path, rc: int) -> bool:
     )
 
 
+def _review_flag_count(render_dir: Path) -> int:
+    """Review flags an exported render recorded, or 0 when nothing explains its exit.
+
+    ``render`` exits 1 both for a finished episode that needs a human look and for a
+    failed one. The sidecar tells them apart: flags are listed and no image failed to
+    generate. Anything else is ambiguous and must not be reported as complete.
+    """
+    try:
+        sidecar = json.loads((render_dir / "sidecar.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(sidecar, dict):
+        return 0
+    flagged, report = sidecar.get("flagged"), sidecar.get("render")
+    if not isinstance(flagged, list) or not isinstance(report, dict):
+        return 0
+    return len(flagged) if report.get("failures") == [] else 0
+
+
 def run_weekly(*, root: Path, run_key: str, cast: Path, assets: Path,
                home: Path, occurrence: str, since: str, until: str,
                source: str, model: str, writer_provider: str, writer_model: str,
@@ -216,8 +235,11 @@ def run_weekly(*, root: Path, run_key: str, cast: Path, assets: Path,
                      "--no-fillers", "--literal"])
         state["render_rc"] = rc
         required = ("strip.jpg", "sidecar.json", "render-manifest.json")
-        state["phase"] = "complete" if rc == 0 and all(
-            (run / "render" / name).is_file() for name in required) else "render_failed"
+        exported = all((run / "render" / name).is_file() for name in required)
+        review_flags = _review_flag_count(run / "render") if exported and rc == 1 else 0
+        if review_flags:
+            state["review_flags"] = review_flags
+        state["phase"] = "complete" if exported and (rc == 0 or review_flags) else "render_failed"
         return _save(status, state)
     finally:
         lock.rmdir()

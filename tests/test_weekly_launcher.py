@@ -538,6 +538,41 @@ def test_weekly_tool_executes_from_trusted_cron_execution_end_to_end(weekly, mon
     assert (len(recorded), len(harness.image_calls), len(harness.vision_calls)) == before
 
 
+def test_weekly_tool_reports_a_flagged_week_as_complete_with_a_count_only(weekly, monkeypatch):
+    from canon import providers
+    from adapters.hermes.weekly_cli import weekly_tool_handler
+    from test_weekly_rehearsal import _flag_every_panel
+
+    args, harness, _calls = weekly
+    _flag_every_panel(harness)
+    original = providers.make_generator
+
+    def generate(source, **kwargs):
+        return original(source, **kwargs, transport=harness.transport, env={'OPENAI_API_KEY': 'synthetic'})
+
+    monkeypatch.setattr(providers, 'make_generator', generate)
+    exec_obj = SimpleNamespace(
+        job_id='weekly-synthetic-job',
+        job_name='Synthetic Weekly',
+        execution_id='exec-1',
+        source='builtin',
+        scheduled_instant='2026-11-27T18:00:00-05:00',
+        started_at='2026-11-27T23:00:05+00:00',
+        profile='default',
+    )
+    cfg = _weekly_plugin_cfg(args)
+    ctx = SimpleNamespace(
+        llm=_make_strict_host_llm(harness, []),
+        dispatch_tool=harness.dispatch_tool,
+        current_cron_execution=lambda: exec_obj,
+        get_config=lambda key, default=None: cfg if key == 'weekly' else default,
+    )
+    payload = json.loads(weekly_tool_handler({}, ctx=ctx))
+    review_flags = payload.pop('review_flags')
+    assert payload == {'job': 'weekly-reel', 'phase': 'complete', 'run_key': '2026-W48'}
+    assert type(review_flags) is int and review_flags > 0
+
+
 def test_plugin_register_exposes_cli_and_declared_weekly_tool():
     import importlib.util
     from test_weekly_rehearsal import REPO_ROOT

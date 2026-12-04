@@ -332,6 +332,9 @@ def _execute_weekly(
                 invoke=invoke,
             )
         result = dict(job=JOB, run_key=run_key, phase=state["phase"])
+        # A count only: the flag texts quote the vision model and stay in the run directory.
+        if state.get("review_flags"):
+            result["review_flags"] = int(state["review_flags"])
         return result, _EXIT_BY_PHASE.get(state["phase"], 5)
     except Exception:
         return dict(job=JOB, phase="refused"), 2

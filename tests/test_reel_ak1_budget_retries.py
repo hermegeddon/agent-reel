@@ -208,6 +208,8 @@ def test_two_pass_budget_renders_all_panels_before_quality_retries(tmp_path, mon
     assert report["failures"] == []
     assert sidecar["render"]["quality_retries"] == 1
     assert sidecar["render"]["retries"] == 1
+    # The exit code alone cannot say "exported, needs a look"; the sidecar records why.
+    assert sidecar["flagged"] == ["p3: text drawn in the art"]
     assert "1 retries (1 quality, 0 transient)" in out_text
     assert "Win caption." in (out_dir / "caption.txt").read_text(encoding="utf-8")
 

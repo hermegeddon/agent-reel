@@ -295,6 +295,9 @@ def sidecar(ir: Mapping[str, Any], *, style: str, render_report: Mapping[str, An
         ],
         "render": dict(render_report),
         "checks": list(checks),
+        # Review flags travel with the episode, so a caller can tell "exported, needs a
+        # human look" from "failed" without reading the render command's stdout.
+        **({"flagged": [str(item) for item in ir["flagged"]]} if ir.get("flagged") else {}),
         **({"cast_binding": dict(ir["cast_binding"])} if ir.get("cast_binding") else {}),
     }
 
