@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
 SHARED_DIRS: tuple[str, ...] = (".agents", ".hindsight")
+BEADS_PULL_TIMEOUT_SECONDS = 15
 
 
 def _is_junction(path: Path) -> bool:
@@ -98,19 +100,28 @@ def setup_worktree(
     return {name: _link_one(root_dir, worktree_dir, name) for name in names}
 
 
-def main() -> int:
-    raw_root = os.environ.get("ORCA_ROOT_PATH", "").strip()
-    if not raw_root:
-        return 0
-
-    root_dir = Path(raw_root)
-    if not root_dir.is_dir():
-        print(
-            f"setup_worktree: ORCA_ROOT_PATH is not a directory ({root_dir}); skipping",
-            file=sys.stderr,
+def pull_beads_dolt(
+    worktree_dir: Path,
+    timeout: float = BEADS_PULL_TIMEOUT_SECONDS,
+) -> bool:
+    """Best-effort, timeout-bounded, non-fatal `bd dolt pull` for a worktree."""
+    if not (worktree_dir / ".beads").is_dir():
+        return False
+    try:
+        result = subprocess.run(
+            ["bd", "dolt", "pull"],
+            cwd=worktree_dir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
         )
-        return 0
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
+
+def main() -> int:
     raw_worktree = os.environ.get("ORCA_WORKTREE_PATH", "").strip()
     worktree_dir = Path(raw_worktree) if raw_worktree else Path.cwd()
     if not worktree_dir.is_dir():
@@ -120,7 +131,18 @@ def main() -> int:
         )
         return 0
 
-    setup_worktree(root_dir, worktree_dir)
+    raw_root = os.environ.get("ORCA_ROOT_PATH", "").strip()
+    if raw_root:
+        root_dir = Path(raw_root)
+        if root_dir.is_dir():
+            setup_worktree(root_dir, worktree_dir)
+        else:
+            print(
+                f"setup_worktree: ORCA_ROOT_PATH is not a directory ({root_dir}); skipping",
+                file=sys.stderr,
+            )
+
+    pull_beads_dolt(worktree_dir)
     return 0
 
 

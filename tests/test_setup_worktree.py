@@ -48,6 +48,7 @@ def _cleanup_link(path: Path) -> None:
 def test_orca_yaml_declares_shared_dirs_and_single_command_setup():
     config = yaml.safe_load((REPO / "orca.yaml").read_text(encoding="utf-8"))
     assert config["worktree"]["sharedDirectories"] == [".agents", ".hindsight"]
+    assert ".beads" not in config["worktree"]["sharedDirectories"]
     assert config["setupAgentStartupPolicy"] == "wait-for-setup"
     setup_cmd = config["scripts"]["setup"]
     assert isinstance(setup_cmd, str)
@@ -166,3 +167,55 @@ def test_cli_invocation_links_and_reruns_idempotently(tmp_path: Path):
     finally:
         _cleanup_link(worktree / ".agents")
         _cleanup_link(worktree / ".hindsight")
+
+
+def test_pull_beads_dolt_skips_when_beads_dir_absent(tmp_path: Path, monkeypatch):
+    called = False
+
+    def _fail_if_called(*args, **kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("subprocess.run should not be called")
+
+    monkeypatch.setattr(setup_worktree.subprocess, "run", _fail_if_called)
+    assert setup_worktree.pull_beads_dolt(tmp_path) is False
+    assert called is False
+
+
+def test_pull_beads_dolt_runs_with_15s_timeout(tmp_path: Path, monkeypatch):
+    (tmp_path / ".beads").mkdir()
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(cmd, returncode=0)
+
+    monkeypatch.setattr(setup_worktree.subprocess, "run", _fake_run)
+    assert setup_worktree.pull_beads_dolt(tmp_path) is True
+    assert captured["cmd"] == ["bd", "dolt", "pull"]
+    assert captured["kwargs"]["cwd"] == tmp_path
+    assert captured["kwargs"]["timeout"] == 15
+    assert captured["kwargs"]["check"] is False
+
+
+def test_pull_beads_dolt_is_non_fatal_on_errors(tmp_path: Path, monkeypatch):
+    (tmp_path / ".beads").mkdir()
+
+    def _raise_missing(*args, **kwargs):
+        raise FileNotFoundError("bd not found")
+
+    monkeypatch.setattr(setup_worktree.subprocess, "run", _raise_missing)
+    assert setup_worktree.pull_beads_dolt(tmp_path) is False
+
+    def _raise_timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout=15)
+
+    monkeypatch.setattr(setup_worktree.subprocess, "run", _raise_timeout)
+    assert setup_worktree.pull_beads_dolt(tmp_path) is False
+
+    def _nonzero(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, returncode=1)
+
+    monkeypatch.setattr(setup_worktree.subprocess, "run", _nonzero)
+    assert setup_worktree.pull_beads_dolt(tmp_path) is False

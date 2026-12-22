@@ -1,4 +1,5 @@
 worktree:
+  # Keep .beads out of sharedDirectories: tracked .beads/ config routes each worktree to the shared Dolt server.
   sharedDirectories:
     - .agents
     - .hindsight
@@ -6,4 +7,5 @@ worktree:
 setupAgentStartupPolicy: wait-for-setup
 
 scripts:
+  # Links shared dirs and runs a best-effort, timeout-bounded non-fatal bd dolt pull.
   setup: python3 scripts/setup_worktree.py

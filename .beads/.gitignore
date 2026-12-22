@@ -1,0 +1,46 @@
+# Dolt database (managed by Dolt, not git)
+dolt/
+embeddeddolt/
+proxieddb/
+
+# Local backups and JSONL snapshots (not committed)
+backup/
+dolt-backup.json
+dolt-backup-state.json
+issues.jsonl
+
+# Runtime, lock, PID, port, and log files
+bd.sock
+bd.sock.startlock
+sync-state.json
+last-touched
+.exclusive-lock
+daemon.*
+push-state.json
+*.lock*
+*.pid
+*.port
+*.log
+*.gate.lock*
+.local_version
+.beads-credential-key
+proxied_server_client_info.json
+redirect
+.sync.lock
+export-state/
+export-state.json
+last_pull
+ephemeral.sqlite3*
+dolt-server.activity
+dolt-server-config.yaml
+dolt-pprof/
+*.corrupt.backup/
+.env
+
+# Legacy / local database files
+*.db*
+db.sqlite
+bd.db
+
+# NOTE: Do NOT add negation patterns here.
+# Config files (config.yaml, metadata.json, .gitignore) are tracked by default.
